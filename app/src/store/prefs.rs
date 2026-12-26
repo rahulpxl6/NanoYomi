@@ -651,6 +651,8 @@ impl Store {
         if !was_incognito && self.data.prefs.incognito {
             self.flush_read_event();
             crate::discord::clear();
+        } else if was_incognito && !self.data.prefs.incognito {
+            crate::page_cache::clear_incognito();
         }
         let after = (
             &self.data.prefs.nsfw,

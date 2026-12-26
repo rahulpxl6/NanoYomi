@@ -62,6 +62,8 @@ impl Reader {
         }
         let (vw, vh) = (f32::from(self.viewport.width), f32::from(self.viewport.height));
         let new_pan = cursor_anchor_pan(self.pan, ratio, anchor.map(|p| (f32::from(p.x), f32::from(p.y))), (vw, vh), self.mode == Mode::Vertical);
+        self.ocr_selecting = false;
+        self.ocr_drag = None;
         self.zoom = target;
         self.pan = new_pan;
         if self.mode == Mode::Vertical {
@@ -239,12 +241,18 @@ impl Reader {
                 .is_some_and(is_wide)
         {
             if delta > 0 && !self.split_step {
+                self.ocr_selecting = false;
+                self.ocr_drag = None;
+                self.ocr_crop = None;
                 self.split_step = true;
                 self.pan = point(0., 0.);
                 self.shown = (usize::MAX, 0);
                 self.sync(Some(window), cx);
                 return cx.notify();
             } else if delta < 0 && self.split_step {
+                self.ocr_selecting = false;
+                self.ocr_drag = None;
+                self.ocr_crop = None;
                 self.split_step = false;
                 self.pan = point(0., 0.);
                 self.shown = (usize::MAX, 0);
@@ -277,6 +285,8 @@ impl Reader {
         if self.pages.is_empty() {
             return;
         }
+        self.ocr_selecting = false;
+        self.ocr_drag = None;
         self.ocr_crop = None;
         if self.mode == Mode::Paged && self.panel_mode {
             if let Some(boxes) = self.panel_boxes.get(&self.page)
@@ -455,6 +465,8 @@ impl Reader {
             (Mode::Paged, "space" | "pagedown" | "down") => self.go(1, window, cx),
             (Mode::Paged, "pageup" | "up") => self.go(-1, window, cx),
             (Mode::Paged, "home") => {
+                self.ocr_selecting = false;
+                self.ocr_drag = None;
                 self.ocr_crop = None;
                 self.reading_up = false;
                 self.page = 0;
@@ -467,6 +479,8 @@ impl Reader {
                 cx.notify();
             }
             (Mode::Paged, "end") if !self.pages.is_empty() => {
+                self.ocr_selecting = false;
+                self.ocr_drag = None;
                 self.ocr_crop = None;
                 self.reading_up = false;
                 self.split_step = false;

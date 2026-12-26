@@ -235,8 +235,20 @@ fn adopt(conn: &Connection, dir: &Path) -> rusqlite::Result<()> {
     sync_adopted_rows(conn, &report.found)
 }
 
+fn cleanup_trash_dirs(dir: &Path, prefix: &str) {
+    let Some(parent) = dir.parent() else { return };
+    let Ok(entries) = std::fs::read_dir(long_path(parent)) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(prefix) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(long_path(&entry.path()));
+        }
+    }
+}
+
 /// Opens the cache folder, migrates out stale flat files, and syncs sharded `pages/xx/` with `cache_db`.
 pub fn set_dir(dir: PathBuf) {
+    cleanup_trash_dirs(&dir, ".kuroyomi-pages-trash-");
     let incog = dir.with_file_name("pages-incognito");
     let _ = std::fs::remove_dir_all(long_path(&incog));
     let _ = INCOGNITO_DIR.set(incog);
@@ -253,7 +265,7 @@ pub fn set_dir(dir: PathBuf) {
     let _ = crate::cache_db::with(|c| sync_adopted_rows(c, &report.found));
     *LAST_FLUSH_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     let _ = DIR.set(dir.clone());
-    evict_global(&dir, CAP_BYTES.load(Ordering::Relaxed), None);
+    evict_global(&dir, CAP_BYTES.load(Ordering::Relaxed), None, true);
 }
 
 /// Returns the user-facing cache directory path (without the Windows `\\?\` prefix for Explorer).
@@ -278,32 +290,56 @@ pub fn clear_incognito() {
 pub fn set_cap_mb(mb: u32) {
     let cap = (mb as u64).saturating_mul(1024 * 1024);
     CAP_BYTES.store(cap, Ordering::Relaxed);
-    if let Some(dir) = DIR.get() {
-        let dir = dir.clone();
-        let spawned = std::thread::Builder::new()
-            .name("kuroyomi-page-evict".into())
-            .spawn(move || evict_global(&dir, cap, None));
-        if spawned.is_err() {
-            evict_global(DIR.get().unwrap(), cap, None);
+    let spawned = std::thread::Builder::new()
+        .name("kuroyomi-page-evict".into())
+        .spawn(|| {
+            let live_cap = CAP_BYTES.load(Ordering::Relaxed);
+            if let Some(dir) = DIR.get() {
+                evict_global(dir, live_cap, None, false);
+            }
+            // Keep active incognito cache within the lower of MAX_INCOGNITO_BYTES and the user's cap.
+            let incog_cap = live_cap.min(MAX_INCOGNITO_BYTES);
+            if let Some(dir) = INCOGNITO_DIR.get() {
+                let mut state = INCOGNITO_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                evict_incognito_locked(&mut state, dir, incog_cap, None);
+            }
+        });
+    if spawned.is_err() {
+        let live_cap = CAP_BYTES.load(Ordering::Relaxed);
+        if let Some(dir) = DIR.get() {
+            evict_global(dir, live_cap, None, false);
         }
-    }
-    // Keep active incognito cache within the lower of MAX_INCOGNITO_BYTES and the user's cap.
-    let incog_cap = cap.min(MAX_INCOGNITO_BYTES);
-    if let Some(dir) = INCOGNITO_DIR.get() {
-        let mut state = INCOGNITO_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        evict_incognito_locked(&mut state, dir, incog_cap, None);
     }
 }
 
 pub fn clear() {
-    let _evict = EVICT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _cache = CACHE_LOCK.write().unwrap_or_else(|e| e.into_inner());
-    PENDING_TOUCHES.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    if let Some(dir) = DIR.get() {
-        let _ = std::fs::remove_dir_all(long_path(dir));
+    let trash = {
+        let _evict = EVICT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cache = CACHE_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        PENDING_TOUCHES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let _ = crate::cache_db::with(|c| c.execute("DELETE FROM pages", []));
+        *LAST_FLUSH_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        DIR.get().and_then(|dir| {
+            let lp = long_path(dir);
+            if !lp.exists() {
+                return None;
+            }
+            let trash_dir = dir.with_file_name(format!(".kuroyomi-pages-trash-{}-{}", std::process::id(), now()));
+            if std::fs::rename(&lp, long_path(&trash_dir)).is_ok() {
+                Some(trash_dir)
+            } else {
+                let _ = std::fs::remove_dir_all(&lp);
+                None
+            }
+        })
+    };
+    if let Some(trash_dir) = trash {
+        let _ = std::thread::Builder::new()
+            .name("kuroyomi-page-clear".into())
+            .spawn(move || {
+                let _ = std::fs::remove_dir_all(long_path(&trash_dir));
+            });
     }
-    let _ = crate::cache_db::with(|c| c.execute("DELETE FROM pages", []));
-    *LAST_FLUSH_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
 }
 
 fn path_normal(key: &str) -> Option<(PageKey, PathBuf)> {
@@ -334,8 +370,11 @@ pub fn get_incognito(key: &str) -> Option<Vec<u8>> {
                 }
                 Some(bytes)
             }
-            Err(_) => {
-                if let Some((old_size, _)) = state.entries.remove(&(id, tag)) {
+            Err(e) => {
+                if e.starts_with(&p.display().to_string())
+                    && std::fs::symlink_metadata(long_path(&p)).is_err_and(|me| me.kind() == std::io::ErrorKind::NotFound)
+                    && let Some((old_size, _)) = state.entries.remove(&(id, tag))
+                {
                     state.used = state.used.saturating_sub(old_size);
                 }
                 None
@@ -418,7 +457,7 @@ pub fn put_incognito(key: &str, downloaded: PathBuf, session: u64) -> PathBuf {
 fn upsert_page(conn: &Connection, id: u64, tag: &PageTag, size: u64, used: i64) -> rusqlite::Result<usize> {
     conn.execute(
         "INSERT INTO pages(id, tag, size, used) VALUES(?1, ?2, ?3, ?4)
-         ON CONFLICT(id, tag) DO UPDATE SET size = excluded.size, used = excluded.used",
+         ON CONFLICT(id, tag) DO UPDATE SET size = excluded.size, used = MAX(pages.used, excluded.used)",
         params![id as i64, &tag[..], size as i64, used],
     )
 }
@@ -461,29 +500,41 @@ fn flush_locked() {
         }
         pending.drain().collect()
     };
-    let ok = crate::cache_db::with(|c| flush_touches_in(c, &batch)).is_some();
-    if !ok {
-        // Restore newest failed entries so a transient DB lock doesn't lose LRU freshness
-        // (while LAST_FLUSH_ATTEMPT throttles retries for TOUCH_FLUSH_INTERVAL).
-        let mut pending = PENDING_TOUCHES.lock().unwrap_or_else(|e| e.into_inner());
-        for (k, used) in batch {
-            pending
-                .entry(k)
-                .and_modify(|e| {
-                    if used > *e {
-                        *e = used;
-                    }
-                })
-                .or_insert(used);
+    match crate::cache_db::try_with(|c| flush_touches_in(c, &batch)) {
+        None => {
+            // No DB handle is open (startup failure or post-shutdown): drop pending touches instead of looping forever.
         }
-        if pending.len() > MAX_PENDING_TOUCHES {
-            let drop_n = pending.len() - MAX_PENDING_TOUCHES;
-            let mut oldest: Vec<(PageKey, i64)> = pending.iter().map(|(&k, &u)| (k, u)).collect();
-            oldest.sort_by_key(|&(_, u)| u);
-            for (k, _) in oldest.into_iter().take(drop_n) {
-                pending.remove(&k);
+        Some(Ok(())) => {}
+        Some(Err(_)) => {
+            // Restore newest failed entries so a transient DB lock doesn't lose LRU freshness
+            // (while LAST_FLUSH_ATTEMPT throttles retries for TOUCH_FLUSH_INTERVAL).
+            let mut pending = PENDING_TOUCHES.lock().unwrap_or_else(|e| e.into_inner());
+            for (k, used) in batch {
+                pending
+                    .entry(k)
+                    .and_modify(|e| {
+                        if used > *e {
+                            *e = used;
+                        }
+                    })
+                    .or_insert(used);
+            }
+            if pending.len() > MAX_PENDING_TOUCHES {
+                let drop_n = pending.len() - MAX_PENDING_TOUCHES;
+                let mut oldest: Vec<(PageKey, i64)> = pending.iter().map(|(&k, &u)| (k, u)).collect();
+                oldest.sort_by_key(|&(_, u)| u);
+                for (k, _) in oldest.into_iter().take(drop_n) {
+                    pending.remove(&k);
+                }
             }
         }
+    }
+}
+
+struct FlushGuard;
+impl Drop for FlushGuard {
+    fn drop(&mut self) {
+        FLUSHER_RUNNING.store(false, Ordering::SeqCst);
     }
 }
 
@@ -494,12 +545,12 @@ fn schedule_touch_flush() {
     let spawned = std::thread::Builder::new()
         .name("kuroyomi-page-touch-flush".into())
         .spawn(|| {
+            let _guard = FlushGuard;
             loop {
                 std::thread::sleep(TOUCH_FLUSH_INTERVAL);
                 flush();
                 let pending = PENDING_TOUCHES.lock().unwrap_or_else(|e| e.into_inner());
                 if pending.is_empty() {
-                    FLUSHER_RUNNING.store(false, Ordering::SeqCst);
                     break;
                 }
                 drop(pending);
@@ -523,9 +574,10 @@ pub fn get(key: &str) -> Option<Vec<u8>> {
                 pending.remove(&k);
             }
         }
+        let had_backlog = pending.len() >= TOUCH_FLUSH_COUNT;
         pending.insert(page_key, now());
         let elapsed = LAST_FLUSH_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
-        pending.len() >= TOUCH_FLUSH_COUNT || elapsed >= TOUCH_FLUSH_INTERVAL
+        elapsed >= TOUCH_FLUSH_INTERVAL || (pending.len() >= TOUCH_FLUSH_COUNT && !had_backlog)
     };
     if flush_now {
         flush_locked();
@@ -551,7 +603,7 @@ pub fn put(key: &str, downloaded: PathBuf) -> PathBuf {
         let _ = crate::cache_db::with(|c| upsert_page(c, id, &tag, size, now()));
         (id, tag)
     };
-    evict_global(root, CAP_BYTES.load(Ordering::Relaxed), Some(inserted));
+    evict_global(root, CAP_BYTES.load(Ordering::Relaxed), Some(inserted), false);
     target
 }
 
@@ -560,8 +612,12 @@ pub fn remove(key: &str) {
     let (id, tag) = hash_key(key);
     if let Some(dir) = INCOGNITO_DIR.get() {
         let mut state = INCOGNITO_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = std::fs::remove_file(path_for_key(dir, id, &tag));
-        if let Some((old_size, _)) = state.entries.remove(&(id, tag)) {
+        let removed = match std::fs::remove_file(path_for_key(dir, id, &tag)) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if removed && let Some((old_size, _)) = state.entries.remove(&(id, tag)) {
             state.used = state.used.saturating_sub(old_size);
         }
     }
@@ -596,8 +652,31 @@ fn query_eviction_rows(conn: &Connection, cap: u64) -> rusqlite::Result<Option<E
 }
 
 /// Phase 2 (FS only, outside `cache_db::CONN`): drops only confirmed `NotFound` rows and unlinks oldest live files.
-fn unlink_for_eviction(dir: &Path, mut total: u64, rows: Vec<(u64, PageTag, u64)>, cap: u64, keep: Option<PageKey>) -> Vec<PageKey> {
+fn unlink_for_eviction(dir: &Path, mut total: u64, rows: Vec<(u64, PageTag, u64)>, cap: u64, keep: Option<PageKey>, full_sweep: bool) -> Vec<PageKey> {
     let mut deleted: Vec<PageKey> = Vec::new();
+    if !full_sweep {
+        for (id, tag, size) in rows {
+            if total <= cap {
+                break;
+            }
+            if keep == Some((id, tag)) {
+                continue;
+            }
+            let p = path_for_key(dir, id, &tag);
+            match std::fs::remove_file(&p) {
+                Ok(()) => {
+                    total = total.saturating_sub(size);
+                    deleted.push((id, tag));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    total = total.saturating_sub(size);
+                    deleted.push((id, tag));
+                }
+                Err(_) => {}
+            }
+        }
+        return deleted;
+    }
     let mut live_rows: Vec<(u64, PageTag, u64)> = Vec::with_capacity(rows.len());
     for (id, tag, size) in rows {
         if keep == Some((id, tag)) {
@@ -661,18 +740,18 @@ fn evict_in(conn: &Connection, dir: &Path, cap: u64, keep: Option<PageKey>) -> r
     let Some((total, rows)) = query_eviction_rows(conn, cap)? else {
         return Ok(());
     };
-    let deleted = unlink_for_eviction(dir, total, rows, cap, keep);
+    let deleted = unlink_for_eviction(dir, total, rows, cap, keep, true);
     delete_page_rows(conn, &deleted)
 }
 
-fn evict_global(dir: &Path, cap: u64, keep: Option<PageKey>) {
+fn evict_global(dir: &Path, cap: u64, keep: Option<PageKey>, full_sweep: bool) {
     let _evict = EVICT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cache = CACHE_LOCK.write().unwrap_or_else(|e| e.into_inner());
     flush_locked();
     let Some(Some((total, rows))) = crate::cache_db::with(|c| query_eviction_rows(c, cap)) else {
         return;
     };
-    let deleted = unlink_for_eviction(dir, total, rows, cap, keep);
+    let deleted = unlink_for_eviction(dir, total, rows, cap, keep, full_sweep);
     if !deleted.is_empty() {
         let _ = crate::cache_db::with(|c| delete_page_rows(c, &deleted));
     }
@@ -850,6 +929,31 @@ mod tests {
         assert!(!path_for_key(&dir, 1, &tag_byte(1)).exists());
         assert!(!path_for_key(&dir, 3, &tag_byte(3)).exists());
         assert_eq!(state.used, 300);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn incremental_eviction_stops_at_cap_without_sweeping_remaining_rows() {
+        let dir = std::env::temp_dir().join(format!("kuroyomi-page-inc-evict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = crate::cache_db::memory();
+        let mk = |id: u64, used: i64, exists: bool| {
+            let tag = tag_byte(id as u8);
+            let p = path_for_key(&dir, id, &tag);
+            if exists {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, vec![0u8; 100]).unwrap();
+            }
+            conn.execute("INSERT INTO pages(id, tag, size, used) VALUES(?1, ?2, 100, ?3)", params![id as i64, &tag[..], used]).unwrap();
+            (id, tag, 100u64)
+        };
+        let rows = vec![mk(1, 10, true), mk(2, 20, true), mk(3, 30, false)];
+        // Cap = 200: removing row 1 brings total 300 -> 200 and stops immediately (row 3 ghost left untouched until startup sweep).
+        let deleted = unlink_for_eviction(&dir, 300, rows, 200, None, false);
+        assert_eq!(deleted, vec![(1, tag_byte(1))]);
+        assert!(!path_for_key(&dir, 1, &tag_byte(1)).exists());
+        assert!(path_for_key(&dir, 2, &tag_byte(2)).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

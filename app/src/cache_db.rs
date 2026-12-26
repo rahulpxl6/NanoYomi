@@ -27,8 +27,7 @@ CREATE TABLE IF NOT EXISTS covers (
     used INTEGER NOT NULL,
     PRIMARY KEY (id, kind)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS covers_used ON covers(used);
-CREATE INDEX IF NOT EXISTS covers_kind_used ON covers(kind, used);
+CREATE INDEX IF NOT EXISTS covers_kind_used ON covers(kind, used, size);
 CREATE TABLE IF NOT EXISTS repo_exts (
     repo TEXT NOT NULL, pos INTEGER NOT NULL, pkg TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL, langs TEXT NOT NULL, nsfw INTEGER NOT NULL,
     mixed INTEGER NOT NULL, source_ids TEXT NOT NULL, sites TEXT NOT NULL, site TEXT, icon_url TEXT NOT NULL, jar_url TEXT NOT NULL, key TEXT NOT NULL,
@@ -79,16 +78,37 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
             .query_map([], |r| r.get::<_, String>(1))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let has_tag = cols.iter().any(|col| col == "tag");
-        let has_covering_idx: bool = conn
+        let idx_cols: Vec<(i64, String)> = conn
             .prepare("PRAGMA index_info(pages_used)")?
-            .query_map([], |r| r.get::<_, String>(2))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .iter()
-            .any(|col| col == "size");
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_covering_idx = idx_cols.len() == 2
+            && idx_cols[0].0 == 0 && idx_cols[0].1 == "used"
+            && idx_cols[1].0 == 1 && idx_cols[1].1 == "size";
         if !has_tag {
             conn.execute_batch("DROP TABLE pages;")?;
         } else if !has_covering_idx {
             conn.execute_batch("DROP INDEX IF EXISTS pages_used;")?;
+        }
+    }
+    // Upgrade `covers` indexes cleanly (drop redundant `covers_used` and ensure covering `(kind, used, size)`).
+    let has_covers: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'covers')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_covers {
+        let covers_idx_cols: Vec<(i64, String)> = conn
+            .prepare("PRAGMA index_info(covers_kind_used)")?
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let covers_covering = covers_idx_cols.len() == 3
+            && covers_idx_cols[0].0 == 0 && covers_idx_cols[0].1 == "kind"
+            && covers_idx_cols[1].0 == 1 && covers_idx_cols[1].1 == "used"
+            && covers_idx_cols[2].0 == 2 && covers_idx_cols[2].1 == "size";
+        let _ = conn.execute_batch("DROP INDEX IF EXISTS covers_used;");
+        if !covers_covering {
+            conn.execute_batch("DROP INDEX IF EXISTS covers_kind_used;")?;
         }
     }
     conn.execute_batch(SCHEMA)?;
@@ -150,16 +170,26 @@ pub fn open(path: &Path) {
     *CONN.lock().unwrap_or_else(|e| e.into_inner()) = conn;
 }
 
-/// Runs `f` on the cache database, or answers None when it couldn't be opened.
+/// Runs `f` on the cache database, distinguishing missing/closed DB (`None`) from SQLite errors (`Some(Err(_))`).
+pub fn try_with<T>(f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Option<rusqlite::Result<T>> {
+    let guard = CONN.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = guard.as_ref()?;
+    let res = f(conn);
+    if let Err(ref e) = res {
+        tracing::warn!(target: "cache_db", "cache DB query failed: {e}");
+    }
+    Some(res)
+}
+
+/// Runs `f` on the cache database, or answers None when it couldn't be opened or failed.
 pub fn with<T>(f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Option<T> {
-    f(CONN.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?).ok()
+    try_with(f).and_then(Result::ok)
 }
 
 /// Checkpoints the WAL into `cache.db` and drops the connection handle during shutdown.
 pub fn checkpoint_and_close() {
-    if let Ok(mut slot) = CONN.lock()
-        && let Some(conn) = slot.take()
-    {
+    let mut slot = CONN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(conn) = slot.take() {
         let _ = conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
     }
 }

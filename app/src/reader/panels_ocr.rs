@@ -12,6 +12,8 @@ impl Reader {
     pub(super) fn toggle_panel_mode(&mut self, cx: &mut Context<Self>) {
         self.panel_mode = !self.panel_mode;
         self.panel_idx = 0;
+        self.ocr_selecting = false;
+        self.ocr_drag = None;
         if self.panel_mode {
             self.ensure_panels_for(self.page, cx);
         } else {

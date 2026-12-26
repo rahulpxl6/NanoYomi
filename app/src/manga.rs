@@ -98,6 +98,7 @@ pub struct MangaView {
     /// Set for a series opened from Downloaded, which can borrow its cover from disk
     folder: Option<Folder>,
     zoom: Option<Zoom>,
+    zoom_gen: u64,
     /// Where the small cover is on screen.
     thumb_at: std::rc::Rc<std::cell::Cell<Bounds<gpui::Pixels>>>,
     pub manga: Value,
@@ -340,6 +341,7 @@ impl MangaView {
             last_cover: None,
             adaptive_tint: None,
             zoom: None,
+            zoom_gen: 0,
             thumb_at: Default::default(),
             manga,
             chapters,
@@ -2211,6 +2213,8 @@ impl MangaView {
     }
 
     fn open_cover(&mut self, thumb: Arc<gpui::RenderImage>, cx: &mut Context<Self>) {
+        self.zoom_gen = self.zoom_gen.wrapping_add(1);
+        let zgen = self.zoom_gen;
         let url = self.manga["thumbnailUrl"].as_str().map(str::to_string);
         let source = self.source.installed.then(|| self.source.clone());
         cx.spawn(async move |this, cx| {
@@ -2221,7 +2225,17 @@ impl MangaView {
             let _ = this.update(cx, |this, cx| {
                 let large = picture.and_then(|p| p.first().cloned());
                 let full = large.is_some();
-                this.zoom = Some(Zoom { image: large.unwrap_or(thumb), full, closing: false });
+                if this.zoom_gen != zgen {
+                    if let Some(img) = large {
+                        crate::drop_images(cx, None, vec![img]);
+                    }
+                    return;
+                }
+                if let Some(prev) = this.zoom.replace(Zoom { image: large.unwrap_or(thumb), full, closing: false })
+                    && prev.full
+                {
+                    crate::drop_images(cx, None, vec![prev.image]);
+                }
                 cx.notify();
             });
         })
@@ -2231,10 +2245,15 @@ impl MangaView {
     fn close_cover(&mut self, cx: &mut Context<Self>) {
         let Some(zoom) = self.zoom.as_mut().filter(|z| !z.closing) else { return };
         zoom.closing = true;
+        self.zoom_gen = self.zoom_gen.wrapping_add(1);
+        let zgen = self.zoom_gen;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(ZOOM_OUT).await;
             let _ = this.update(cx, |this, cx| {
+                if this.zoom_gen != zgen {
+                    return;
+                }
                 if let Some(zoom) = this.zoom.take() {
                     if zoom.full {
                         crate::drop_images(cx, None, vec![zoom.image]);
@@ -2677,7 +2696,7 @@ impl MangaView {
                                 d.child(crate::catalog::small_button("browser", "Browser", false).h(u(26.)).px(u(9.)).text_size(u(11.5)).on_click(cx.listener(|this, _, _, cx| this.open_in_browser(cx))))
                             })
                             .when(self.local || self.source.id == crate::local::SOURCE_ID || !self.downloaded.is_empty(), |d| {
-                                let (src, ttl, is_local_dir, local_path) = (self.source.clone(), self.title(), self.local || self.source.id == crate::local::SOURCE_ID, self.url().to_string());
+                                let (src, ttl, is_local_dir, local_path) = (self.source.clone(), self.title(), self.source.id == crate::local::SOURCE_ID, self.url().to_string());
                                 d.child(crate::catalog::small_button("open-dir", "Folder", false).h(u(26.)).px(u(9.)).text_size(u(11.5)).on_click(move |_, _, _| {
                                     let target = if is_local_dir {
                                         let p = std::path::PathBuf::from(&local_path);

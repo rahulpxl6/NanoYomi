@@ -36,9 +36,24 @@ fn is_hidden_entry(name: &str) -> bool {
 }
 
 fn is_hidden_path(path: &Path) -> bool {
-    path.file_name()
+    let by_name = path
+        .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(is_hidden_entry)
+        .is_some_and(is_hidden_entry);
+    if by_name {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        if let Ok(meta) = std::fs::symlink_metadata(long_path(path))
+            && meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn archive_entry_is_hidden(name: &str) -> bool {
@@ -95,7 +110,14 @@ fn percent_encode_path(s: &str) -> String {
 
 /// Converts a filesystem path into a properly formed RFC 8089 `file:///` (or `file://server/...`) URL.
 pub fn path_to_file_url(path: &Path) -> String {
-    let raw = path.to_string_lossy();
+    let raw_in = path.to_string_lossy();
+    let is_root_relative = raw_in.starts_with('/') || raw_in.starts_with('\\');
+    let resolved = if path.is_relative() && !is_root_relative {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    } else {
+        path.to_path_buf()
+    };
+    let raw = resolved.to_string_lossy();
     let (is_unc, rest) = strip_extended_prefix(&raw);
     let slash = rest.replace('\\', "/");
     if is_unc {
@@ -310,6 +332,8 @@ fn parse_status_value(raw: &str) -> Option<i64> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "ongoing" => Some(1),
         "completed" | "finished" => Some(2),
+        "licensed" => Some(3),
+        "publishing finished" => Some(4),
         "cancelled" | "canceled" => Some(5),
         "hiatus" | "on hiatus" => Some(6),
         _ => None,
@@ -320,6 +344,8 @@ fn status_to_xml(status: i64) -> Option<&'static str> {
     match status {
         1 => Some("Ongoing"),
         2 => Some("Completed"),
+        3 => Some("Licensed"),
+        4 => Some("Publishing Finished"),
         5 => Some("Cancelled"),
         6 => Some("Hiatus"),
         _ => None,
@@ -583,13 +609,10 @@ fn parse_xml_doc(xml: &str) -> Option<XmlDoc> {
             cursor = end;
             continue;
         }
-        let Some(open_end) = find_tag_close(inner, lt + 1) else {
-            break;
-        };
+        let open_end = find_tag_close(inner, lt + 1)?;
         let inside = &inner[lt + 1..open_end - 1];
         if inside.starts_with('/') {
-            cursor = open_end;
-            continue;
+            return None;
         }
         let name = parse_tag_name(inside.trim_start()).to_string();
         let is_empty = inside.trim_end().ends_with('/');
@@ -634,7 +657,7 @@ fn parse_xml_doc(xml: &str) -> Option<XmlDoc> {
             });
             cursor = close_end;
         } else {
-            break;
+            return None;
         }
     }
     let trailing_ws = inner[cursor..].to_string();
@@ -669,18 +692,33 @@ impl XmlDoc {
 
     fn set_tag(&mut self, name: &str, value: Option<&str>) {
         let trimmed = value.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(ix) = self
+        let matches: Vec<usize> = self
             .children
             .iter()
-            .position(|c| c.tag.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(name)))
-        {
+            .enumerate()
+            .filter_map(|(i, c)| c.tag.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(name)).then_some(i))
+            .collect();
+        if let Some(&first_ix) = matches.first() {
             if let Some(v) = trimmed {
-                let child = &mut self.children[ix];
+                if self.children[first_ix].complex {
+                    // Preserve elements containing inline comments or nested markup verbatim.
+                    return;
+                }
+                let child = &mut self.children[first_ix];
                 child.text = Some(v.to_string());
-                child.complex = false;
                 child.raw = format!("{}{}{}", child.open_tag, xml_escape(v), child.close_tag);
-            } else if !self.children[ix].complex {
-                self.children.remove(ix);
+                // Remove stale duplicate copies after the first matching tag.
+                for &dup_ix in matches[1..].iter().rev() {
+                    if !self.children[dup_ix].complex {
+                        self.children.remove(dup_ix);
+                    }
+                }
+            } else {
+                for &ix in matches.iter().rev() {
+                    if !self.children[ix].complex {
+                        self.children.remove(ix);
+                    }
+                }
             }
         } else if let Some(v) = trimmed {
             let lead = self
@@ -707,6 +745,35 @@ impl XmlDoc {
         }
     }
 
+    fn normalize_utf8_prolog(&mut self) {
+        if let Some(start) = self.prolog.find("<?xml")
+            && let Some(end_rel) = self.prolog[start..].find("?>")
+        {
+            let decl = &self.prolog[start..start + end_rel];
+            let lower = decl.to_ascii_lowercase();
+            if let Some(enc_idx) = lower.find("encoding") {
+                let after = &decl[enc_idx + "encoding".len()..];
+                let trimmed = after.trim_start();
+                if let Some(eq_rest) = trimmed.strip_prefix('=') {
+                    let val_start_ws = eq_rest.trim_start();
+                    if let Some(q) = val_start_ws.chars().next().filter(|&c| c == '"' || c == '\'')
+                        && let Some(q_end) = val_start_ws[1..].find(q)
+                    {
+                        let enc_val = &val_start_ws[1..1 + q_end];
+                        if !enc_val.eq_ignore_ascii_case("utf-8") && !enc_val.eq_ignore_ascii_case("utf8") {
+                            let val_offset = start + enc_idx + "encoding".len()
+                                + (after.len() - trimmed.len())
+                                + 1
+                                + (eq_rest.len() - val_start_ws.len())
+                                + 1;
+                            self.prolog.replace_range(val_offset..val_offset + q_end, "utf-8");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn render(&self) -> String {
         let mut out = String::new();
         out.push_str(&self.prolog);
@@ -715,10 +782,9 @@ impl XmlDoc {
             out.push_str(&c.lead);
             out.push_str(&c.raw);
         }
+        out.push_str(&self.trailing_ws);
         if !self.children.is_empty() && !self.trailing_ws.contains('\n') {
             out.push('\n');
-        } else {
-            out.push_str(&self.trailing_ws);
         }
         out.push_str(&self.root_close);
         out.push_str(&self.epilog);
@@ -763,7 +829,14 @@ pub fn parse_comic_info(xml: &str) -> ComicInfo {
     let manga = raw_manga.as_deref().and_then(MangaReading::parse);
     let status = doc
         .get_tag("PublishingStatusTachiyomi")
-        .or_else(|| doc.get_tag("ty:PublishingStatusTachiyomi"))
+        .or_else(|| {
+            doc.children.iter().find_map(|c| {
+                c.tag
+                    .as_deref()
+                    .filter(|t| t.rsplit_once(':').is_some_and(|(_, local)| local.eq_ignore_ascii_case("PublishingStatusTachiyomi")))
+                    .and_then(|_| c.text.clone())
+            })
+        })
         .or_else(|| doc.get_tag("Status"))
         .and_then(|s| parse_status_value(&s))
         // Backward compatibility for legacy files that stored status strings inside `<Manga>`.
@@ -816,6 +889,7 @@ pub fn read_comic_info(target: &Path) -> Option<ComicInfo> {
 /// attributes, comments, namespaces, and `<Pages>`).
 pub fn merge_comic_info_xml(existing_xml: Option<&str>, info: &ComicInfo) -> String {
     let mut doc = existing_xml.and_then(parse_xml_doc).unwrap_or_else(XmlDoc::default_empty);
+    doc.normalize_utf8_prolog();
     doc.set_tag("Series", info.title.as_deref());
     if info.chapter_title.is_some() {
         doc.set_tag("Title", info.chapter_title.as_deref());
@@ -834,15 +908,28 @@ pub fn merge_comic_info_xml(existing_xml: Option<&str>, info: &ComicInfo) -> Str
         // Migrate legacy KuroYomi status text out of `<Manga>`.
         doc.set_tag("Manga", None);
     }
-    let status_tag = if doc.get_tag("ty:PublishingStatusTachiyomi").is_some() {
-        "ty:PublishingStatusTachiyomi"
-    } else if doc.get_tag("Status").is_some() && doc.get_tag("PublishingStatusTachiyomi").is_none() {
-        "Status"
+    let prefixed_status_tag = doc.children.iter().find_map(|c| {
+        c.tag.as_deref().filter(|t| {
+            t.eq_ignore_ascii_case("PublishingStatusTachiyomi")
+                || t.rsplit_once(':')
+                    .is_some_and(|(_, local)| local.eq_ignore_ascii_case("PublishingStatusTachiyomi"))
+        })
+    }).map(str::to_string);
+    let status_tag = if let Some(existing) = prefixed_status_tag.as_deref() {
+        existing.to_string()
+    } else if doc.get_tag("Status").is_some() {
+        "Status".to_string()
     } else {
-        "PublishingStatusTachiyomi"
+        "PublishingStatusTachiyomi".to_string()
     };
-    let status_text = info.status.and_then(status_to_xml);
-    doc.set_tag(status_tag, status_text);
+    match info.status {
+        None => doc.set_tag(&status_tag, None),
+        Some(code) => {
+            if let Some(status_text) = status_to_xml(code) {
+                doc.set_tag(&status_tag, Some(status_text));
+            }
+        }
+    }
     let num_str = info.number.map(|n| n.to_string());
     if info.number.is_some() {
         doc.set_tag("Number", num_str.as_deref());
@@ -962,15 +1049,26 @@ pub fn write_archive_comic_info(archive_path: &Path, info: &ComicInfo) -> Result
     let result = (|| -> Result<(), String> {
         let tmp_file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
         let mut writer = zip::ZipWriter::new(tmp_file);
+        let mut was_encrypted = false;
         for i in 0..reader.len() {
             let entry = reader.by_index_raw(i).map_err(|e| e.to_string())?;
-            if existing_xml_name.as_deref() == Some(entry.name().map_err(|e| e.to_string())?.as_ref()) {
+            let ename = entry.name().map_err(|e| e.to_string())?;
+            let is_xml = !archive_entry_is_hidden(ename.as_ref())
+                && archive_entry_basename(ename.as_ref()).is_some_and(|f| f.eq_ignore_ascii_case("ComicInfo.xml"));
+            if is_xml {
+                if entry.encrypted() {
+                    was_encrypted = true;
+                }
                 continue;
             }
             writer.raw_copy_file(entry).map_err(|e| format!("copy entry failed: {e}"))?;
         }
+        let mut opts = zip::write::SimpleFileOptions::default();
+        if was_encrypted && !pw.is_empty() {
+            opts = opts.with_aes_encryption(zip::AesMode::Aes256, &pw);
+        }
         writer
-            .start_file(xml_target_name, zip::write::SimpleFileOptions::default())
+            .start_file(xml_target_name, opts)
             .map_err(|e| e.to_string())?;
         writer.write_all(merged_xml.as_bytes()).map_err(|e| e.to_string())?;
         writer.finish().map_err(|e| e.to_string())?;
@@ -1065,15 +1163,32 @@ fn read_archive_comic_info(archive_path: &Path) -> Option<ComicInfo> {
 }
 
 /// Extracts a bracketed `[Group]` scanlator tag from a local chapter filename when XML is absent,
-/// skipping common noise/language tags (`[RAW]`, `[END]`, `[EN]`, etc.).
+/// skipping common noise/language tags (`[RAW]`, `[END]`, `[EN]`, etc.) and supporting nested brackets.
 fn extract_local_scanlator(name: &str) -> Option<String> {
-    let mut rest = name;
-    while let Some(open) = rest.find('[') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else {
+    let bytes = name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'[' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut depth = 1usize;
+        let mut j = start;
+        while j < bytes.len() && depth > 0 {
+            if bytes[j] == b'[' {
+                depth += 1;
+            } else if bytes[j] == b']' {
+                depth -= 1;
+            }
+            if depth > 0 {
+                j += 1;
+            }
+        }
+        if depth != 0 {
             break;
-        };
-        let tag = after[..close].trim();
+        }
+        let tag = name[start..j].trim();
         let lower = tag.to_ascii_lowercase();
         let is_noise = tag.is_empty()
             || matches!(
@@ -1086,7 +1201,7 @@ fn extract_local_scanlator(name: &str) -> Option<String> {
         if !is_noise {
             return Some(tag.to_string());
         }
-        rest = &after[close + 1..];
+        i = j + 1;
     }
     None
 }
@@ -1163,7 +1278,29 @@ pub fn read_cover_bytes(series_dir: &Path) -> Option<Vec<u8>> {
     let first = first_chapter_path(series_dir)?;
     let pages = page_files(&first);
     let first_page = pages.first()?;
-    read_page_bytes(&first, first_page).ok()
+    read_page_bytes_capped(&first, first_page, MAX_COVER_BYTES).ok()
+}
+
+/// Cheap metadata probe for `list_series` (root `ComicInfo.xml`, or up to the first 3 chapters so
+/// an untagged earlier folder doesn't hide metadata in the next CBZ while avoiding huge archive storms).
+fn read_comic_info_shallow(target: &Path) -> Option<ComicInfo> {
+    let root_xml = read_file_capped(&long_path(&target.join("ComicInfo.xml")), MAX_XML_BYTES, "ComicInfo.xml")
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|xml| parse_comic_info(&xml));
+    if root_xml.is_some() {
+        return root_xml;
+    }
+    chapter_paths_sorted(target).into_iter().take(3).find_map(|ch| {
+        if ch.is_file() && is_archive(&ch) {
+            read_archive_comic_info(&ch)
+        } else {
+            read_file_capped(&long_path(&ch.join("ComicInfo.xml")), MAX_XML_BYTES, "ComicInfo.xml")
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .map(|xml| parse_comic_info(&xml))
+        }
+    })
 }
 
 /// Scans `root` where each immediate subdirectory is a series containing .cbz/.zip files or image subfolders.
@@ -1185,8 +1322,15 @@ pub fn list_series(root: &Path) -> Vec<Value> {
     dirs.sort_by(|a, b| natural_cmp(&a.0, &b.0).then_with(|| a.0.cmp(&b.0)));
     dirs = dedup_case_insensitive(dirs, |(name, _)| name.clone());
     dirs.into_iter()
-        .map(|(folder_name, dir)| {
-            let info = read_comic_info(&dir).unwrap_or_default();
+        .filter_map(|(folder_name, dir)| {
+            let first = first_chapter_path(&dir);
+            if first.is_none() && find_cover_in_dir(&dir).is_none() {
+                return None;
+            }
+            let info = read_comic_info_shallow(&dir).unwrap_or_default();
+            Some((folder_name, dir, info))
+        })
+        .map(|(folder_name, dir, info)| {
             let title = info
                 .display_title()
                 .filter(|s| !s.is_empty())
@@ -1346,6 +1490,10 @@ pub fn page_files(chapter_path: &Path) -> Vec<String> {
 }
 
 pub fn read_page_bytes(chapter_path: &Path, page_ref: &str) -> Result<Vec<u8>, String> {
+    read_page_bytes_capped(chapter_path, page_ref, MAX_PAGE_BYTES)
+}
+
+fn read_page_bytes_capped(chapter_path: &Path, page_ref: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
     let lp = long_path(chapter_path);
     if lp.is_file() && is_archive(chapter_path) {
         if !is_safe_archive_entry(page_ref) {
@@ -1357,11 +1505,11 @@ pub fn read_page_bytes(chapter_path: &Path, page_ref: &str) -> Result<Vec<u8>, S
                 // Never pre-allocate from untrusted zip header entry.size().
                 let mut buf = Vec::new();
                 entry
-                    .take(MAX_PAGE_BYTES + 1)
+                    .take(max_bytes.saturating_add(1))
                     .read_to_end(&mut buf)
                     .map_err(|e| format!("read {page_ref}: {e}"))?;
-                if buf.len() as u64 > MAX_PAGE_BYTES {
-                    return Err(format!("entry {page_ref} exceeds 64 MB limit"));
+                if buf.len() as u64 > max_bytes {
+                    return Err(format!("entry {page_ref} exceeds {} MB limit", max_bytes / (1024 * 1024)));
                 }
                 Ok(buf)
             };
@@ -1387,7 +1535,7 @@ pub fn read_page_bytes(chapter_path: &Path, page_ref: &str) -> Result<Vec<u8>, S
         if full_canon.parent() != Some(dir_canon.as_path()) || !full_canon.is_file() {
             return Err(format!("Refusing page outside chapter folder: {page_ref}"));
         }
-        read_file_capped(&full_canon, MAX_PAGE_BYTES, page_ref)
+        read_file_capped(&full_canon, max_bytes, page_ref)
     }
 }
 
@@ -1644,6 +1792,59 @@ mod tests {
         assert!(!is_safe_archive_entry(r"\001.jpg"));
         assert!(read_file_capped(&ch.join("001.png"), 1, "001.png").is_err());
         assert_eq!(read_file_capped(&ch.join("001.png"), 2, "001.png").unwrap(), b"ok");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn xml_guards_statuses_duplicates_nested_scanlators_and_empty_dirs() {
+        // Licensed (3) and Publishing Finished (4) round-trip cleanly instead of being deleted.
+        let xml = merge_comic_info_xml(
+            Some("<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><ComicInfo><Series>Old</Series><Writer>A</Writer><Writer>B</Writer><Summary>x <!-- keep --> y</Summary><tachiyomi:PublishingStatusTachiyomi>Ongoing</tachiyomi:PublishingStatusTachiyomi></ComicInfo>"),
+            &ComicInfo {
+                title: Some("New".into()),
+                author: Some("Solo".into()),
+                summary: Some("Overwrite attempt".into()),
+                status: Some(4),
+                ..Default::default()
+            },
+        );
+        assert!(xml.contains("encoding=\"utf-8\""), "{xml}");
+        assert!(xml.contains("<!-- keep -->"), "inline comment must stay intact: {xml}");
+        assert_eq!(xml.matches("<Writer>").count(), 1, "duplicate Writer must be collapsed: {xml}");
+        assert!(xml.contains("<tachiyomi:PublishingStatusTachiyomi>Publishing Finished</tachiyomi:PublishingStatusTachiyomi>"), "{xml}");
+        assert_eq!(parse_comic_info(&xml).status, Some(4));
+
+        // Unknown status code must not erase existing tag.
+        let preserved = merge_comic_info_xml(Some(&xml), &ComicInfo { status: Some(99), ..Default::default() });
+        assert_eq!(parse_comic_info(&preserved).status, Some(4));
+
+        // Truncated or orphan tags fail parsing safely so write guards abort instead of silently dropping tails.
+        assert!(parse_xml_doc("<ComicInfo><Title>A</Title><Broken").is_none());
+        assert!(parse_xml_doc("<ComicInfo></Stray><Title>A</Title></ComicInfo>").is_none());
+
+        // Single-line trailing content (even without newline) is preserved verbatim by render().
+        let mut doc = parse_xml_doc("<ComicInfo><Title>A</Title>   </ComicInfo>").unwrap();
+        doc.set_tag("Title", Some("B"));
+        assert!(doc.render().contains("</Title>   \n</ComicInfo>"), "got: {}", doc.render());
+
+        // Nested brackets in scanlator tags keep outer balanced tag.
+        assert_eq!(extract_local_scanlator("Ch 1 [Group [v2]].cbz").as_deref(), Some("Group [v2]"));
+        assert_eq!(extract_local_scanlator("Ch 1 [RAW] [[EN] Team].cbz").as_deref(), Some("[EN] Team"));
+
+        // Relative paths resolve against cwd instead of becoming root-absolute file:///rel.
+        let rel_url = path_to_file_url(Path::new("sub/cover.jpg"));
+        assert!(rel_url.starts_with("file:///") && !rel_url.eq("file:///sub/cover.jpg"), "{rel_url}");
+
+        // list_series skips empty directories with no chapters or cover image.
+        let root = std::env::temp_dir().join(format!("kuroyomi-local-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Empty Series")).unwrap();
+        let ch = root.join("Real Series").join("Ch 1");
+        std::fs::create_dir_all(&ch).unwrap();
+        std::fs::write(ch.join("001.png"), b"img").unwrap();
+        let list = list_series(&root);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["title"], "Real Series");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

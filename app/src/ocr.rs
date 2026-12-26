@@ -5,6 +5,50 @@
 //! - macOS (planned): Apple `Vision` (`VNRecognizeTextRequest`).
 //! - Linux (planned): `tesseract` / PaddleOCR CLI fallback.
 
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x30FF // CJK symbols, Hiragana, Katakana
+        | 0x3400..=0x4DBF // CJK Unified Ext A
+        | 0x4E00..=0x9FFF // CJK Unified
+        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+        | 0xFF00..=0xFFEF // Halfwidth/Fullwidth
+        | 0x20000..=0x2A6DF // CJK Unified Ext B
+    )
+}
+
+#[cfg(any(windows, test))]
+fn join_ocr_words(words: &[String], lang: &str) -> String {
+    let cjk_lang = {
+        let l = lang.to_ascii_lowercase();
+        l.starts_with("ja") || l.starts_with("zh")
+    };
+    let mut out = String::new();
+    let mut prev_last: Option<char> = None;
+    for w in words {
+        let trimmed = w.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let first = trimmed.chars().next();
+        let need_space = if let (Some(p), Some(n)) = (prev_last, first) {
+            if cjk_lang && (is_cjk_char(p) || is_cjk_char(n)) {
+                false
+            } else {
+                !(is_cjk_char(p) && is_cjk_char(n))
+            }
+        } else {
+            false
+        };
+        if need_space {
+            out.push(' ');
+        }
+        out.push_str(trimmed);
+        prev_last = trimmed.chars().next_back();
+    }
+    out
+}
+
 /// OCR recognition result with language fallback metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcrOutput {
@@ -178,7 +222,42 @@ pub fn recognize_bytes_region(
                 .map_err(|e| e.to_string())?;
 
                 let ocr_res = engine.RecognizeAsync(&bmp).map_err(|e| e.to_string())?.join().map_err(|e| e.to_string())?;
-                let text = ocr_res.Text().map_err(|e| e.to_string())?.to_string();
+                let mut lines_out = Vec::new();
+                if let Ok(lines) = ocr_res.Lines() {
+                    let line_count = lines.Size().unwrap_or(0);
+                    for li in 0..line_count {
+                        let Ok(line) = lines.GetAt(li) else { continue };
+                        let mut words = Vec::new();
+                        if let Ok(wl) = line.Words() {
+                            let wc = wl.Size().unwrap_or(0);
+                            for wi in 0..wc {
+                                if let Ok(w) = wl.GetAt(wi)
+                                    && let Ok(t) = w.Text()
+                                {
+                                    words.push(t.to_string());
+                                }
+                            }
+                        }
+                        if words.is_empty() {
+                            if let Ok(t) = line.Text() {
+                                let s = t.to_string();
+                                if !s.trim().is_empty() {
+                                    lines_out.push(s.trim().to_owned());
+                                }
+                            }
+                        } else {
+                            let joined = join_ocr_words(&words, &used_lang);
+                            if !joined.is_empty() {
+                                lines_out.push(joined);
+                            }
+                        }
+                    }
+                }
+                let text = if lines_out.is_empty() {
+                    ocr_res.Text().map_err(|e| e.to_string())?.to_string()
+                } else {
+                    lines_out.join("\n")
+                };
                 Ok(OcrOutput {
                     text: text.trim().to_owned(),
                     used_lang,
@@ -239,5 +318,17 @@ mod tests {
 
         assert_eq!(clamp_ocr_dims(800, 1200, 4096), (800, 1200));
         assert_eq!(clamp_ocr_dims(2000, 10000, 4096), (819, 4096));
+    }
+
+    #[test]
+    fn joins_cjk_words_without_ascii_spaces_while_keeping_latin_spaces() {
+        let ja: Vec<String> = ["本", "を", "読", "む"].into_iter().map(String::from).collect();
+        assert_eq!(join_ocr_words(&ja, "ja"), "本を読む");
+        let zh: Vec<String> = ["你", "好", "世", "界"].into_iter().map(String::from).collect();
+        assert_eq!(join_ocr_words(&zh, "zh-Hans"), "你好世界");
+        let en: Vec<String> = ["Hello", "world!"].into_iter().map(String::from).collect();
+        assert_eq!(join_ocr_words(&en, "en-US"), "Hello world!");
+        let ko: Vec<String> = ["안녕", "하세요"].into_iter().map(String::from).collect();
+        assert_eq!(join_ocr_words(&ko, "ko"), "안녕 하세요");
     }
 }

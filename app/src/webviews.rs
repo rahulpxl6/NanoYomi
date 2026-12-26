@@ -262,48 +262,50 @@ fn cookies_of(views: &[(i64, Rc<wry::WebView>)]) -> Vec<(i64, String, Vec<wry::c
 
 struct PostCookieResult {
     view: i64,
+    epoch: u64,
     snap: Option<(String, Vec<wry::cookie::Cookie<'static>>)>,
     seed: Vec<wry::cookie::Cookie<'static>>,
     send_closed: bool,
 }
 
 fn run_post_cookie_op_unlocked(op: PostCookieOp) -> Option<PostCookieResult> {
+    let epoch = COOKIE_EPOCH.load(Ordering::Acquire);
     match op {
         PostCookieOp::None => None,
         PostCookieOp::Sync { view, wv, send_closed } => {
             if CLEARING_COOKIES.load(Ordering::Acquire) {
-                return Some(PostCookieResult { view, snap: None, seed: Vec::new(), send_closed });
+                return Some(PostCookieResult { view, epoch, snap: None, seed: Vec::new(), send_closed });
             }
             let snap = wv.url().ok().and_then(|url| wv.cookies_for_url(&url).ok().map(|c| (url, c)));
-            Some(PostCookieResult { view, snap, seed: Vec::new(), send_closed })
+            Some(PostCookieResult { view, epoch, snap, seed: Vec::new(), send_closed })
         }
         PostCookieOp::Seed { view, wv } => {
             let seed = wv.cookies().unwrap_or_default();
-            Some(PostCookieResult { view, snap: None, seed, send_closed: false })
+            Some(PostCookieResult { view, epoch, snap: None, seed, send_closed: false })
         }
     }
 }
 
 fn apply_post_cookie_op(host: &mut WebViewHost, res: Option<PostCookieResult>) {
-    let Some(PostCookieResult { view, snap, seed, send_closed }) = res else { return };
-    for c in seed {
-        let (key, val) = cookie_key_of(&c, "");
-        host.known_cookies.insert(key, val);
-    }
-    if let Some((url, cookies)) = snap
-        && !CLEARING_COOKIES.load(Ordering::Acquire)
-    {
-        let fallback = cookie_host_from_url(&url).unwrap_or_default();
-        let fresh: Vec<String> = cookies
-            .iter()
-            .filter(|c| {
-                let (key, val) = cookie_key_of(c, &fallback);
-                host.known_cookies.insert(key, val)
-            })
-            .map(|c| c.to_string())
-            .collect();
-        if !fresh.is_empty() {
-            let _ = host.cookie_tx.unbounded_send(CookieQueueItem::Cookies(url, fresh));
+    let Some(PostCookieResult { view, epoch, snap, seed, send_closed }) = res else { return };
+    if COOKIE_EPOCH.load(Ordering::Acquire) == epoch && !CLEARING_COOKIES.load(Ordering::Acquire) {
+        for c in seed {
+            let (key, val) = cookie_key_of(&c, "");
+            host.known_cookies.insert(key, val);
+        }
+        if let Some((url, cookies)) = snap {
+            let fallback = cookie_host_from_url(&url).unwrap_or_default();
+            let fresh: Vec<String> = cookies
+                .iter()
+                .filter(|c| {
+                    let (key, val) = cookie_key_of(c, &fallback);
+                    host.known_cookies.insert(key, val)
+                })
+                .map(|c| c.to_string())
+                .collect();
+            if !fresh.is_empty() {
+                let _ = host.cookie_tx.unbounded_send(CookieQueueItem::Cookies(url, fresh));
+            }
         }
     }
     if send_closed {

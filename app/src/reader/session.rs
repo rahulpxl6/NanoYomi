@@ -197,6 +197,11 @@ impl Reader {
     pub(super) fn set_crop_borders(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.crop_borders = on;
         self.sizes.clear();
+        self.panel_boxes.clear();
+        self.panel_idx = 0;
+        self.ocr_selecting = false;
+        self.ocr_drag = None;
+        self.ocr_crop = None;
         self.save_layout_pref(cx, |p| p.reader_crop_borders = on, |r| r.crop_borders = Some(on));
         if !self.pages.is_empty() {
             self.release_all(Some(window), cx);
@@ -213,6 +218,11 @@ impl Reader {
     pub(super) fn set_split_wide(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.split_wide = on;
         self.split_step = false;
+        self.panel_boxes.clear();
+        self.panel_idx = 0;
+        self.ocr_selecting = false;
+        self.ocr_drag = None;
+        self.ocr_crop = None;
         self.save_layout_pref(cx, |p| p.reader_split_wide = on, |r| r.split_wide = Some(on));
         if !self.pages.is_empty() {
             self.release_all(Some(window), cx);
@@ -228,6 +238,11 @@ impl Reader {
 
     pub(super) fn set_rotate_wide(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.rotate_wide = on;
+        self.panel_boxes.clear();
+        self.panel_idx = 0;
+        self.ocr_selecting = false;
+        self.ocr_drag = None;
+        self.ocr_crop = None;
         self.save_layout_pref(cx, |p| p.reader_rotate_wide = on, |r| r.rotate_wide = Some(on));
         if !self.pages.is_empty() {
             self.release_all(Some(window), cx);
@@ -279,6 +294,11 @@ impl Reader {
             }
         }
         self.split_step = false;
+        self.ocr_selecting = false;
+        self.ocr_drag = None;
+        self.ocr_crop = None;
+        self.panel_boxes.clear();
+        self.panel_idx = 0;
         self.trigger_refit(Some(window), cx);
     }
 
@@ -502,7 +522,7 @@ impl Reader {
             let result = source.call(cx, "chapterUrl", json!({ "chapter": chapter })).await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(v) if v.as_str().is_some_and(|u| u.starts_with("http")) => {
+                    Ok(v) if v.as_str().is_some_and(|u| u.starts_with("https://") || u.starts_with("http://")) => {
                         this.notice = None;
                         return cx.open_url(v.as_str().unwrap_or_default());
                     }

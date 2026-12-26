@@ -4018,6 +4018,7 @@ impl Settings {
                 }))
                 .child(ui::action_button_compact("covers-clear", if self.covers_cleared { "Cleared" } else { "Clear" }, ButtonTone::Secondary).on_click(cx.listener(|this, _, _, cx| {
                     crate::covers::clear_cache();
+                    crate::local::release_cached_archives(None);
                     cx.emit(SettingsEvent::ClearCovers);
                     this.covers_cleared = true;
                     this.disk_usage = None;

@@ -1069,7 +1069,7 @@ fn build_taps(src_len: usize, dst_len: usize) -> Vec<AxisTap> {
     for d in 0..dst_len {
         let center = (d as f32 + 0.5) * ratio - 0.5;
         let lo = (center - support).floor().max(0.0) as usize;
-        let hi = (center + support).ceil().min((src_len - 1) as f32) as usize;
+        let hi = (center + support).ceil().min(src_len.saturating_sub(1) as f32) as usize;
         let mut weights = Vec::with_capacity(hi - lo + 1);
         let mut sum = 0.0f32;
         if use_box {

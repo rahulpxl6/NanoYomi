@@ -2710,12 +2710,12 @@ fn main() {
         return ask_to_update();
     }
     cache_db::open(&data_dir.join("cache.db"));
+    // Register JPEG XL decoder hook before cover compaction spawns so legacy JXL covers decode cleanly.
+    jxl_oxide::integration::register_image_decoding_hook();
     covers::set_cache_dir(data_dir.join("covers"));
     covers::spawn_legacy_compaction();
     page_cache::set_dir(data_dir.join("pages"));
     downloads::set_dir(data_dir.join("downloads"));
-    // Kagane serves JPEG XL, which `image` only decodes through this hook.
-    jxl_oxide::integration::register_image_decoding_hook();
     fonts::set_dir(data_dir.join("fonts"));
     let first = Store::load(data_dir.join("library.json"));
     theme::set_custom_themes(&first.prefs().custom_themes_json);
@@ -2788,6 +2788,8 @@ fn main() {
                 }
                 webviews::shutdown(cx);
                 // In case Root wasn't open yet, still drain any background threads.
+                covers::shutdown();
+                local::release_cached_archives(None);
                 store::drain_bg();
                 page_cache::flush();
                 cache_db::checkpoint_and_close();

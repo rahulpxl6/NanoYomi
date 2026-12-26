@@ -234,7 +234,12 @@ pub fn local_pages(source: &Source, title: &str, chapter: &Value) -> Option<Vec<
 }
 
 pub fn images_in(dir: &Path) -> Option<Vec<PathBuf>> {
-    let mut pages: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| is_image(p)).collect();
+    let mut pages: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_image(p))
+        .collect();
     pages.sort_by(|a, b| crate::chapter_num::natural_cmp_path(a, b));
     (!pages.is_empty()).then_some(pages)
 }
@@ -247,7 +252,7 @@ pub fn natural(a: &str, b: &str) -> std::cmp::Ordering {
 pub fn is_image(p: &Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "jxl" | "bmp" | "heif"))
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "jxl" | "bmp"))
 }
 
 fn extract_root() -> PathBuf {

@@ -445,7 +445,8 @@ impl Reader {
                     }
                 };
                 if let Err(e) = &res && e != "cancelled" && e != "decode queue busy" {
-                    page_cache::remove(&cache_key); // an error page, not an image
+                    // Only reached after page bytes were loaded; safe to evict corrupt cached entries.
+                    page_cache::remove(&cache_key);
                 }
                 res.map(|pic| Some((pic, dims)))
             }

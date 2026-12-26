@@ -23,6 +23,7 @@ pub enum InputEvent {
 pub struct TabComplete;
 
 const MAX_UNDO: usize = 128;
+const MAX_UNDO_BYTES: usize = 2 * 1024 * 1024;
 
 fn clamp_char_boundary(text: &str, byte_offset: usize) -> usize {
     let mut i = byte_offset.min(text.len());
@@ -248,7 +249,7 @@ fn line_range_at(text: &str, byte: usize, multiline: bool) -> Range<usize> {
 
 /// Returns true when a keystroke represents Windows `AltGr` (`Ctrl+Alt` without `platform`).
 fn is_alt_gr(control: bool, alt: bool, platform: bool) -> bool {
-    control && alt && !platform
+    cfg!(windows) && control && alt && !platform
 }
 
 struct InputBuf<'a> {
@@ -711,8 +712,9 @@ impl TextInput {
         }
         if self.undo.last().is_none_or(|last| last.0 != snap.0) {
             self.undo.push(snap);
-            if self.undo.len() > MAX_UNDO {
-                self.undo.remove(0);
+            let mut total_bytes: usize = self.undo.iter().map(|u| u.0.len()).sum();
+            while self.undo.len() > MAX_UNDO || (self.undo.len() > 1 && total_bytes > MAX_UNDO_BYTES) {
+                total_bytes = total_bytes.saturating_sub(self.undo.remove(0).0.len());
             }
         }
         self.redo.clear();
@@ -1147,7 +1149,7 @@ impl TextInput {
                 cx.stop_propagation();
                 return;
             }
-            ("z", true, false) if !self.read_only => {
+            ("z", true, false) if !self.read_only && !self.secret => {
                 let Some((text, cursor, anchor)) = self.undo.pop() else {
                     cx.stop_propagation();
                     return;
@@ -1164,7 +1166,7 @@ impl TextInput {
                 cx.notify();
                 return;
             }
-            ("y", true, false) | ("z", true, true) if !self.read_only => {
+            ("y", true, false) | ("z", true, true) if !self.read_only && !self.secret => {
                 let Some((text, cursor, anchor)) = self.redo.pop() else {
                     cx.stop_propagation();
                     return;
@@ -1921,9 +1923,14 @@ impl Render for TextInput {
                 let hit = this.byte_at_point(ev.position);
                 match ev.click_count {
                     2 => {
-                        let r = word_range_at(&this.text, hit);
-                        this.anchor = (r.start != r.end).then_some(r.start);
-                        this.cursor = r.end;
+                        if this.secret {
+                            this.anchor = (!this.text.is_empty()).then_some(0);
+                            this.cursor = this.text.len();
+                        } else {
+                            let r = word_range_at(&this.text, hit);
+                            this.anchor = (r.start != r.end).then_some(r.start);
+                            this.cursor = r.end;
+                        }
                         this.dragging = false;
                     }
                     3 => {
@@ -2102,7 +2109,7 @@ mod tests {
         assert_eq!(line_range_at("one\ntwo\nthree", 5, true), 4..7);
         assert_eq!(line_range_at("one\ntwo\nthree", 5, false), 0..13);
 
-        assert!(is_alt_gr(true, true, false));
+        assert_eq!(is_alt_gr(true, true, false), cfg!(windows));
         assert!(!is_alt_gr(true, false, false));
         assert!(!is_alt_gr(true, true, true));
     }

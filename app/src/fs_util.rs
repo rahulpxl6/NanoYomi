@@ -35,6 +35,9 @@ pub fn long_path(path: &Path) -> PathBuf {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.is_empty() {
+            return PathBuf::new();
+        }
         for ch in &mut wide {
             if *ch == b'/' as u16 {
                 *ch = b'\\' as u16;
@@ -42,6 +45,15 @@ pub fn long_path(path: &Path) -> PathBuf {
         }
         let slash_norm = PathBuf::from(OsString::from_wide(&wide));
         let mut units: Vec<u16> = slash_norm.as_os_str().encode_wide().collect();
+        // Leave Windows drive-relative paths (`C:foo` without `\`) untouched instead of mangling cwd joins.
+        let is_drive_relative = units.len() >= 2
+            && units[0] < 128
+            && (units[0] as u8).is_ascii_alphabetic()
+            && units[1] == b':' as u16
+            && units.get(2).copied() != Some(b'\\' as u16);
+        if is_drive_relative {
+            return slash_norm;
+        }
         let is_device = units.len() >= 4
             && units[0] == b'\\' as u16
             && units[1] == b'\\' as u16
@@ -116,6 +128,9 @@ pub fn long_path(path: &Path) -> PathBuf {
 pub fn move_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
     let from = long_path(from);
     let to = long_path(to);
+    if from == to {
+        return Ok(());
+    }
     if let Some(parent) = to.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -161,18 +176,19 @@ pub fn rename_retry(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Writes `bytes` to a sibling temp file and atomically renames it into place (retrying on Windows lock contention).
 pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+    let lp = long_path(path);
     let bytes = bytes.as_ref();
-    if let Some(parent) = path.parent()
+    if let Some(parent) = lp.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = temp_sibling(path);
+    let tmp = temp_sibling(&lp);
     if let Err(e) = std::fs::write(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    match rename_retry(&tmp, path) {
+    match rename_retry(&tmp, &lp) {
         Ok(()) => Ok(()),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -183,11 +199,19 @@ pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
 
 /// Reads at most `limit` bytes from `path`, returning an error instead of truncating if it exceeds `limit`.
 pub fn read_file_capped(path: &Path, limit: u64, label: &str) -> Result<Vec<u8>, String> {
-    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let lp = long_path(path);
+    let f = std::fs::File::open(&lp).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut buf = Vec::new();
     f.take(limit.saturating_add(1)).read_to_end(&mut buf).map_err(|e| format!("read {label}: {e}"))?;
     if buf.len() as u64 > limit {
-        return Err(format!("{label} exceeds {} MB limit", limit / (1024 * 1024)));
+        let limit_str = if limit >= 1024 * 1024 {
+            format!("{} MB", limit / (1024 * 1024))
+        } else if limit >= 1024 {
+            format!("{} KB", limit / 1024)
+        } else {
+            format!("{limit} B")
+        };
+        return Err(format!("{label} exceeds {limit_str} limit"));
     }
     Ok(buf)
 }
@@ -257,5 +281,21 @@ mod tests {
         assert_eq!(long_path(Path::new(r"\\?\C:\already.bin")), PathBuf::from(r"\\?\C:\already.bin"));
         assert_eq!(long_path(Path::new(r"\\server\share\dir\file.bin")), PathBuf::from(r"\\?\UNC\server\share\dir\file.bin"));
         assert_eq!(long_path(Path::new(r"\\.\pipe\test")), PathBuf::from(r"\\.\pipe\test"));
+        assert_eq!(long_path(Path::new("")), PathBuf::new());
+        assert_eq!(long_path(Path::new("C:foo")), PathBuf::from("C:foo"));
+    }
+
+    #[test]
+    fn read_file_capped_formats_sub_megabyte_limits_clearly() {
+        let dir = std::env::temp_dir().join(format!("kuroyomi-fs-cap-fmt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.xml");
+        std::fs::write(&file, vec![b'a'; 2048]).unwrap();
+        let err = read_file_capped(&file, 1024, "ComicInfo.xml").unwrap_err();
+        assert!(err.contains("1 KB limit"), "got: {err}");
+        let err_b = read_file_capped(&file, 500, "tiny").unwrap_err();
+        assert!(err_b.contains("500 B limit"), "got: {err_b}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

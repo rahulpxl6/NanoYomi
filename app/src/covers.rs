@@ -117,10 +117,50 @@ fn tracker_thumb_size() -> (u32, u32) {
 
 static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static COVERS_GEN: AtomicU64 = AtomicU64::new(0);
+/// Lock order: `EVICT_LOCK -> CACHE_GEN_LOCK -> TOUCHED_DB / cache_db::CONN`.
+static EVICT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Mutex::default);
 /// Coordinates `clear_cache()` against disk/DB writes so cleared caches never gain ghost rows or orphan files.
 static CACHE_GEN_LOCK: LazyLock<RwLock<()>> = LazyLock::new(RwLock::default);
 static COMPACTING: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static TOUCHED_DB: LazyLock<Mutex<HashMap<(u64, u8), i64>>> = LazyLock::new(Mutex::default);
+
+struct CompactingGuard;
+impl Drop for CompactingGuard {
+    fn drop(&mut self) {
+        COMPACTING.store(false, Ordering::SeqCst);
+    }
+}
+
+fn is_corrupt_image_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    !lower.contains("cancelled")
+        && !lower.contains("decode queue busy")
+        && !lower.contains("decode worker failed")
+        && !lower.contains("image too large")
+        && !lower.contains("unsupported")
+        && !lower.contains("heif")
+        && lower.starts_with("not an image")
+}
+
+fn is_file_url(s: &str) -> bool {
+    s.len() >= 7 && s[..7].eq_ignore_ascii_case("file://")
+}
+
+fn cleanup_trash_dirs(dir: &Path, prefix: &str) {
+    let Some(parent) = dir.parent() else { return };
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(prefix) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+pub fn shutdown() {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
 
 type InflightKey = (u64, String, String, u8);
 #[derive(Clone)]
@@ -202,6 +242,7 @@ fn cleanup_stale_tmp_files(dir: &Path) {
 }
 
 pub fn set_cache_dir(dir: PathBuf) {
+    cleanup_trash_dirs(&dir, ".kuroyomi-covers-trash-");
     cleanup_stale_tmp_files(&dir);
     let found = scan_cover_dir(&dir);
     let existing_keys: HashSet<(u64, u8)> = found.iter().map(|&(id, kind, _, _)| (id, kind)).collect();
@@ -223,13 +264,31 @@ pub fn covers_gen() -> u64 {
 }
 
 pub fn clear_cache() {
-    let _guard = CACHE_GEN_LOCK.write().unwrap_or_else(|e| e.into_inner());
-    COVERS_GEN.fetch_add(1, Ordering::SeqCst);
-    TOUCHED_DB.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    if let Some(dir) = CACHE_DIR.get() {
-        let _ = std::fs::remove_dir_all(dir);
+    let trash = {
+        let _guard = CACHE_GEN_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        COVERS_GEN.fetch_add(1, Ordering::SeqCst);
+        TOUCHED_DB.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let _ = crate::cache_db::with(|c| c.execute("DELETE FROM covers", []));
+        CACHE_DIR.get().and_then(|dir| {
+            if !dir.exists() {
+                return None;
+            }
+            let trash_dir = dir.with_file_name(format!(".kuroyomi-covers-trash-{}-{}", std::process::id(), now_ms()));
+            if std::fs::rename(dir, &trash_dir).is_ok() {
+                Some(trash_dir)
+            } else {
+                let _ = std::fs::remove_dir_all(dir);
+                None
+            }
+        })
+    };
+    if let Some(trash_dir) = trash {
+        let _ = std::thread::Builder::new()
+            .name("kuroyomi-cover-clear".into())
+            .spawn(move || {
+                let _ = std::fs::remove_dir_all(trash_dir);
+            });
     }
-    let _ = crate::cache_db::with(|c| c.execute("DELETE FROM covers", []));
 }
 
 /// Spawns one low-overhead background pass to shrink any pre-`L4.1.1` full-res flat cover files
@@ -248,14 +307,14 @@ pub fn spawn_legacy_compaction() {
         return;
     }
     let start_gen = covers_gen();
-    let _ = std::thread::Builder::new().name("kuroyomi-cover-compact".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("kuroyomi-cover-compact".into()).spawn(move || {
+        let _compacting_guard = CompactingGuard;
         let (converted, removed, saved_bytes) = compact_legacy_dir_in(&dir, start_gen, |op| {
             let _ = crate::cache_db::with(op);
         });
-        if covers_gen() == start_gen {
+        if covers_gen() == start_gen && !SHUTDOWN.load(Ordering::Relaxed) {
             evict_covers_global(&dir);
         }
-        COMPACTING.store(false, Ordering::SeqCst);
         if converted > 0 || removed > 0 {
             tracing::info!(
                 target: "covers",
@@ -264,6 +323,9 @@ pub fn spawn_legacy_compaction() {
             );
         }
     });
+    if spawned.is_err() {
+        COMPACTING.store(false, Ordering::SeqCst);
+    }
 }
 
 fn cover_id(key: &str) -> u64 {
@@ -392,69 +454,81 @@ fn remove_cover_row(id: u64, kind: u8) {
     TOUCHED_DB.lock().unwrap_or_else(|e| e.into_inner()).remove(&(id, kind));
 }
 
-fn touch_cover_debounced(id: u64, kind: u8, size: u64, cache_gen: u64) {
+fn touch_cover_debounced(id: u64, kind: u8, _size: u64, cache_gen: u64) {
     let now = now_ms();
     let _guard = CACHE_GEN_LOCK.read().unwrap_or_else(|e| e.into_inner());
     if covers_gen() != cache_gen {
         return;
     }
     {
-        let mut map = TOUCHED_DB.lock().unwrap_or_else(|e| e.into_inner());
+        let map = TOUCHED_DB.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&prev) = map.get(&(id, kind))
-            && now.saturating_sub(prev) < DB_TOUCH_COOLDOWN_MS
+            && now >= prev
+            && now - prev < DB_TOUCH_COOLDOWN_MS
         {
             return;
         }
+    }
+    // UPDATE-only (never INSERT, never overwrite `size`, never regress `used`).
+    let updated = crate::cache_db::with(|c| {
+        c.execute(
+            "UPDATE covers SET used = ?3 WHERE id = ?1 AND kind = ?2 AND used < ?3",
+            params![id as i64, kind as i64, now],
+        )
+    });
+    if updated.is_some() {
+        let mut map = TOUCHED_DB.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() >= MAX_TOUCH_ENTRIES {
-            map.retain(|_, prev| now.saturating_sub(*prev) < DB_TOUCH_COOLDOWN_MS);
+            map.retain(|_, prev| now >= *prev && now - *prev < DB_TOUCH_COOLDOWN_MS);
             if map.len() >= MAX_TOUCH_ENTRIES {
                 map.clear();
             }
         }
         map.insert((id, kind), now);
     }
-    // Use UPDATE (never INSERT) so a touch can never resurrect a cleared or evicted row.
-    let _ = crate::cache_db::with(|c| {
-        c.execute(
-            "UPDATE covers SET size = ?3, used = ?4 WHERE id = ?1 AND kind = ?2",
-            params![id as i64, kind as i64, size as i64, now],
-        )
-    });
 }
 
 /// Computes eviction candidates under `conn` without performing any filesystem syscalls while locked.
-fn select_evictions(conn: &Connection, total_cap: u64, full_cap: u64) -> rusqlite::Result<Vec<(i64, u8)>> {
-    let mut to_delete: Vec<(i64, u8)> = Vec::new();
+fn select_evictions(conn: &Connection, total_cap: u64, full_cap: u64) -> rusqlite::Result<Vec<(i64, u8, i64)>> {
+    let mut to_delete: Vec<(i64, u8, i64)> = Vec::new();
     let mut scheduled_bytes = 0u64;
-    let mut full_total = conn.query_row(
-        "SELECT COALESCE(SUM(size), 0) FROM covers WHERE kind = ?1",
-        params![KIND_FULL as i64],
-        |r| r.get::<_, i64>(0),
-    )? as u64;
+    let mut full_total = conn
+        .query_row(
+            "SELECT COALESCE(SUM(size), 0) FROM covers WHERE kind = ?1",
+            params![KIND_FULL as i64],
+            |r| r.get::<_, i64>(0),
+        )?
+        .max(0) as u64;
     if full_total > full_cap {
-        let mut stmt = conn.prepare("SELECT id, size FROM covers WHERE kind = ?1 ORDER BY used ASC")?;
-        for row in stmt.query_map(params![KIND_FULL as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64)))? {
-            let (id, size) = row?;
+        let mut stmt = conn.prepare("SELECT id, size, used FROM covers WHERE kind = ?1 ORDER BY used ASC")?;
+        for row in stmt.query_map(params![KIND_FULL as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?.max(0) as u64, r.get::<_, i64>(2)?))
+        })? {
+            let (id, size, used) = row?;
             if full_total <= full_cap {
                 break;
             }
             full_total = full_total.saturating_sub(size);
             scheduled_bytes = scheduled_bytes.saturating_add(size);
-            to_delete.push((id, KIND_FULL));
+            to_delete.push((id, KIND_FULL, used));
         }
     }
 
-    let mut total = (conn.query_row("SELECT COALESCE(SUM(size), 0) FROM covers", [], |r| r.get::<_, i64>(0))? as u64)
+    let mut total = (conn
+        .query_row("SELECT COALESCE(SUM(size), 0) FROM covers", [], |r| r.get::<_, i64>(0))?
+        .max(0) as u64)
         .saturating_sub(scheduled_bytes);
     if total > total_cap {
-        let evicted_full: HashSet<i64> = to_delete.iter().map(|&(id, _)| id).collect();
+        let evicted_full: HashSet<i64> = to_delete.iter().map(|&(id, _, _)| id).collect();
         for kind in [KIND_LEGACY, KIND_FULL, KIND_THUMB] {
             if total <= total_cap {
                 break;
             }
-            let mut stmt = conn.prepare("SELECT id, size FROM covers WHERE kind = ?1 ORDER BY used ASC")?;
-            for row in stmt.query_map(params![kind as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64)))? {
-                let (id, size) = row?;
+            let mut stmt = conn.prepare("SELECT id, size, used FROM covers WHERE kind = ?1 ORDER BY used ASC")?;
+            for row in stmt.query_map(params![kind as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?.max(0) as u64, r.get::<_, i64>(2)?))
+            })? {
+                let (id, size, used) = row?;
                 if kind == KIND_FULL && evicted_full.contains(&id) {
                     continue;
                 }
@@ -462,35 +536,36 @@ fn select_evictions(conn: &Connection, total_cap: u64, full_cap: u64) -> rusqlit
                     break;
                 }
                 total = total.saturating_sub(size);
-                to_delete.push((id, kind));
+                to_delete.push((id, kind, used));
             }
         }
     }
     Ok(to_delete)
 }
 
-fn unlink_candidates(dir: &Path, candidates: Vec<(i64, u8)>) -> Vec<(i64, u8)> {
+fn unlink_candidates(dir: &Path, candidates: &[(i64, u8, i64)]) -> Vec<(i64, u8, i64)> {
     let mut removed = Vec::with_capacity(candidates.len());
-    for (id, kind) in candidates {
+    for &(id, kind, used) in candidates {
         let path = path_for_kind(dir, id as u64, kind);
         match std::fs::remove_file(&path) {
-            Ok(()) => removed.push((id, kind)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => removed.push((id, kind)),
+            Ok(()) => removed.push((id, kind, used)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => removed.push((id, kind, used)),
             Err(_) => {}
         }
     }
     removed
 }
 
-fn delete_evicted_rows(conn: &Connection, removed: &[(i64, u8)]) -> rusqlite::Result<()> {
+#[cfg(test)]
+fn delete_evicted_rows(conn: &Connection, removed: &[(i64, u8, i64)]) -> rusqlite::Result<()> {
     if removed.is_empty() {
         return Ok(());
     }
     conn.execute_batch("BEGIN")?;
     let tx_res = (|| -> rusqlite::Result<()> {
-        let mut del = conn.prepare("DELETE FROM covers WHERE id = ?1 AND kind = ?2")?;
-        for &(id, kind) in removed {
-            del.execute(params![id, kind as i64])?;
+        let mut del = conn.prepare("DELETE FROM covers WHERE id = ?1 AND kind = ?2 AND used <= ?3")?;
+        for &(id, kind, used) in removed {
+            del.execute(params![id, kind as i64, used])?;
         }
         Ok(())
     })();
@@ -504,19 +579,49 @@ fn delete_evicted_rows(conn: &Connection, removed: &[(i64, u8)]) -> rusqlite::Re
 }
 
 fn evict_covers_global(dir: &Path) {
+    let _evict = EVICT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_gen = covers_gen();
+    let _gen_guard = CACHE_GEN_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    if covers_gen() != expected_gen {
+        return;
+    }
     let Some(candidates) = crate::cache_db::with(|c| select_evictions(c, DISK_CAP_BYTES, FULL_CAP_BYTES)) else {
         return;
     };
     if candidates.is_empty() {
         return;
     }
-    let removed = unlink_candidates(dir, candidates);
-    if removed.is_empty() {
+    // Delete only rows whose `used` timestamp has not advanced before unlinking so concurrent touches/writes win.
+    let stale_deleted = crate::cache_db::with(|c| {
+        c.execute_batch("BEGIN")?;
+        let mut actually_deleted = Vec::with_capacity(candidates.len());
+        let tx_res = (|| -> rusqlite::Result<()> {
+            let mut del = c.prepare("DELETE FROM covers WHERE id = ?1 AND kind = ?2 AND used <= ?3")?;
+            for &(id, kind, used) in &candidates {
+                if del.execute(params![id, kind as i64, used])? > 0 {
+                    actually_deleted.push((id, kind, used));
+                }
+            }
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                c.execute_batch("COMMIT")?;
+                Ok(actually_deleted)
+            }
+            Err(e) => {
+                let _ = c.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    });
+    let Some(deleted_rows) = stale_deleted else { return };
+    if deleted_rows.is_empty() {
         return;
     }
-    let _ = crate::cache_db::with(|c| delete_evicted_rows(c, &removed));
+    let _ = unlink_candidates(dir, &deleted_rows);
     let mut touched = TOUCHED_DB.lock().unwrap_or_else(|e| e.into_inner());
-    for &(id, kind) in &removed {
+    for &(id, kind, _) in &deleted_rows {
         touched.remove(&(id as u64, kind));
     }
 }
@@ -524,7 +629,7 @@ fn evict_covers_global(dir: &Path) {
 #[cfg(test)]
 fn evict_covers_in(conn: &Connection, dir: &Path, total_cap: u64, full_cap: u64) -> rusqlite::Result<()> {
     let candidates = select_evictions(conn, total_cap, full_cap)?;
-    let removed = unlink_candidates(dir, candidates);
+    let removed = unlink_candidates(dir, &candidates);
     delete_evicted_rows(conn, &removed)
 }
 
@@ -624,7 +729,7 @@ where
     let mut removed = 0usize;
     let mut saved_bytes = 0u64;
     for entry in entries.flatten() {
-        if covers_gen() != start_gen {
+        if covers_gen() != start_gen || SHUTDOWN.load(Ordering::Relaxed) {
             break;
         }
         let Ok(ft) = entry.file_type() else { continue };
@@ -640,7 +745,7 @@ where
         let old_len = entry.metadata().map_or(0, |m| m.len());
         let thumb_target = thumb_path_in(dir, id);
         let mut new_len = None;
-        let mut safe_to_remove = thumb_target.exists();
+        let mut safe_to_remove = std::fs::metadata(&thumb_target).is_ok_and(|m| m.len() > 0);
         if !safe_to_remove {
             let Ok(bytes) = read_file_capped(&path, MAX_COVER_BYTES, "legacy cover") else {
                 // Keep unreadable/locked/oversized legacy files rather than destroying the only copy.
@@ -652,10 +757,13 @@ where
                         continue;
                     };
                     let _guard = CACHE_GEN_LOCK.read().unwrap_or_else(|e| e.into_inner());
-                    if covers_gen() != start_gen {
+                    if covers_gen() != start_gen || SHUTDOWN.load(Ordering::Relaxed) {
                         break;
                     }
-                    if atomic_write(&thumb_target, &encoded).is_ok() {
+                    // Never overwrite a fresh non-empty thumb created by an active fetch while we decoded.
+                    if std::fs::metadata(&thumb_target).is_ok_and(|m| m.len() > 0) {
+                        safe_to_remove = true;
+                    } else if atomic_write(&thumb_target, &encoded).is_ok() {
                         new_len = Some(encoded.len() as u64);
                         converted += 1;
                         safe_to_remove = true;
@@ -680,9 +788,9 @@ where
                         });
                     }
                 }
-                Err(_) => {
-                    // Truly corrupt/non-image flat file: safe to clean up.
-                    safe_to_remove = true;
+                Err(e) => {
+                    // Only remove definitive corrupt/non-image flat files; preserve unsupported/limit-rejected/transient files.
+                    safe_to_remove = is_corrupt_image_error(&e);
                 }
             }
         }
@@ -745,19 +853,20 @@ fn file_url_to_path(raw: &str) -> PathBuf {
     let lower = raw.to_ascii_lowercase();
     let stripped = if lower.starts_with("file://localhost/") {
         format!("/{}", &raw["file://localhost/".len()..])
+    } else if lower.starts_with("file:////") {
+        let rest = raw["file:////".len()..].trim_start_matches('/');
+        format!("//{rest}")
     } else if lower.starts_with("file:///") {
         let rest = &raw["file:///".len()..];
-        let trimmed = rest.trim_start_matches('/');
-        if rest.starts_with("//") {
-            format!("//{trimmed}")
-        } else {
-            format!("/{rest}")
-        }
+        format!("/{rest}")
     } else if lower.starts_with("file://") {
         let rest = &raw["file://".len()..];
         let b = rest.as_bytes();
         let is_drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
-        if rest.starts_with('/') || is_drive {
+        let dec = percent_decode(rest);
+        let db = dec.as_bytes();
+        let dec_is_drive = db.len() >= 2 && db[0].is_ascii_alphabetic() && db[1] == b':';
+        if rest.starts_with('/') || is_drive || dec_is_drive {
             rest.to_string()
         } else {
             format!("//{rest}")
@@ -779,7 +888,19 @@ fn file_url_to_path(raw: &str) -> PathBuf {
     if literal.exists() {
         return literal;
     }
-    candidate(&percent_decode(&stripped))
+    let decoded_full = candidate(&percent_decode(&stripped));
+    if decoded_full.exists() {
+        return decoded_full;
+    }
+    let no_qf = stripped.split(['?', '#']).next().unwrap_or(&stripped);
+    if no_qf.len() != stripped.len() {
+        let dec_qf = candidate(&percent_decode(no_qf));
+        if dec_qf.exists() {
+            return dec_qf;
+        }
+        return dec_qf;
+    }
+    decoded_full
 }
 
 async fn decode_and_cache_thumb(bytes: Vec<u8>, id: u64, cache_gen: u64, target_size: (u32, u32)) -> Result<(Picture, bool), String> {
@@ -827,7 +948,7 @@ async fn load_cover_for_gen(source: &Source, cx: &mut gpui::AsyncApp, url: &str,
         return cx
             .background_executor()
             .spawn(async move {
-                let bytes = if raw_url.starts_with("file://") {
+                let bytes = if is_file_url(&raw_url) {
                     read_file_capped(&file_url_to_path(&raw_url), MAX_COVER_BYTES, "local cover")?
                 } else {
                     crate::local::read_cover_bytes(Path::new(&raw_url)).ok_or_else(|| "no local cover".to_string())?
@@ -929,7 +1050,7 @@ pub async fn load_full(source: Option<&Source>, cx: &mut gpui::AsyncApp, url: &s
         return cx
             .background_executor()
             .spawn(async move {
-                let bytes = if raw_url.starts_with("file://") {
+                let bytes = if is_file_url(&raw_url) {
                     read_file_capped(&file_url_to_path(&raw_url), MAX_COVER_BYTES, "local cover").ok()?
                 } else {
                     crate::local::read_cover_bytes(Path::new(&raw_url))?
@@ -997,6 +1118,21 @@ pub async fn load_full(source: Option<&Source>, cx: &mut gpui::AsyncApp, url: &s
             .await;
         if fetched.is_some() {
             return fetched;
+        }
+    }
+
+    if let Some(p) = full.clone()
+        && covers_gen() == cache_gen
+    {
+        let hit = cx
+            .background_executor()
+            .spawn(async move {
+                let bytes = read_file_capped(&p, MAX_COVER_BYTES, "full cover").ok()?;
+                images::decode_cover_bytes_priority(bytes, covers_cancel_token(cache_gen), images::fit(1600, 2400)).await.ok()
+            })
+            .await;
+        if hit.is_some() {
+            return hit;
         }
     }
 
@@ -1096,8 +1232,8 @@ fn read_zip_entry_capped(
 ) -> Option<Vec<u8>> {
     fn read_capped(zf: zip::read::ZipFile<'_, std::fs::File>) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
-        zf.take(MAX_LOCAL_PAGE_BYTES.saturating_add(1)).read_to_end(&mut bytes).ok()?;
-        (bytes.len() as u64 <= MAX_LOCAL_PAGE_BYTES).then_some(bytes)
+        zf.take(MAX_COVER_BYTES.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= MAX_COVER_BYTES).then_some(bytes)
     }
     if let Ok(zf) = zip.by_name(name) {
         // Never re-read an unencrypted oversized entry via `by_name_decrypt`.
@@ -1171,12 +1307,22 @@ async fn load_local(series: PathBuf, chapter: Option<String>, cache_gen: u64) ->
     if let Some(id) = cache_id {
         if from_cache {
             let len = bytes.len() as u64;
-            if let Ok(pic) = images::decode_cover_bytes_priority(bytes, covers_cancel_token(cache_gen), images::fill(target_size.0, target_size.1)).await {
-                touch_cover_debounced(id, KIND_THUMB, len, cache_gen);
-                return Ok(pic);
+            match images::decode_cover_bytes_priority(bytes, covers_cancel_token(cache_gen), images::fill(target_size.0, target_size.1)).await {
+                Ok(pic) => {
+                    touch_cover_debounced(id, KIND_THUMB, len, cache_gen);
+                    return Ok(pic);
+                }
+                Err(e) if !is_corrupt_image_error(&e) => {
+                    return Err(e);
+                }
+                Err(_) => {}
             }
-            // Corrupt cached archive thumb: remove it and regenerate from the archive.
+            // Corrupt cached archive thumb: remove it only if cache gen matches, then regenerate from the archive.
             if let Some(dir) = CACHE_DIR.get() {
+                let _guard = CACHE_GEN_LOCK.read().unwrap_or_else(|e| e.into_inner());
+                if covers_gen() != cache_gen {
+                    return Err("cover cache cleared".into());
+                }
                 let _ = std::fs::remove_file(thumb_path_in(dir, id));
                 remove_cover_row(id, KIND_THUMB);
             }
@@ -1481,7 +1627,7 @@ impl Covers {
                         };
                         drop_images(cx, None, evicted);
                     }
-                    InflightOutcome::Cancelled => {}
+                    InflightOutcome::Cancelled => return,
                     InflightOutcome::Err(_) if offline => {
                         covers.missing.insert(url_owned);
                     }
@@ -1816,5 +1962,20 @@ mod tests {
         rgba.put_pixel(0, 0, image::Rgba([10, 20, 30, 0]));
         let png = encode_thumb(&image::DynamicImage::ImageRgba8(rgba)).unwrap();
         assert_eq!(image::guess_format(&png).unwrap(), image::ImageFormat::Png);
+    }
+
+    #[test]
+    fn file_url_and_corrupt_error_guards_cover_edge_cases() {
+        assert!(is_file_url("FILE:///C:/cover.png"));
+        assert!(!is_file_url("https://example.com/a.jpg"));
+        assert_eq!(file_url_to_path("file:////server/share/cover.jpg"), PathBuf::from("//server/share/cover.jpg"));
+        assert_eq!(file_url_to_path("file://C%3A/cover.jpg"), PathBuf::from("C:/cover.jpg"));
+        assert_eq!(file_url_to_path("file:///C:/cover.jpg?v=2#frag"), PathBuf::from("C:/cover.jpg"));
+
+        assert!(is_corrupt_image_error("not an image (invalid PNG)"));
+        assert!(!is_corrupt_image_error("cancelled"));
+        assert!(!is_corrupt_image_error("decode queue busy"));
+        assert!(!is_corrupt_image_error("image too large (20000x20000)"));
+        assert!(!is_corrupt_image_error("unsupported animated AVIF sequence"));
     }
 }
