@@ -20,6 +20,8 @@ impl Store {
         keys: &std::collections::HashSet<(String, String)>,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Flush any coalesced event before deleting so the snapshot reflects latest state.
+        self.flush_read_event();
         let deleted_events = if ids.is_empty() {
             vec![]
         } else {
@@ -145,6 +147,7 @@ impl Store {
     }
 
     pub fn remove_from_history(&mut self, source: &str, url: &str, cx: &mut Context<Self>) {
+        self.flush_read_event();
         let at = now_ms();
         if let Some(entry) =
             self.edit_series(cx, |series| clear_progress_for(series, source, url, at))
@@ -157,6 +160,7 @@ impl Store {
     /// Clears reading progress and Timeline events, keeping snapshots of both for Undo.
     /// Returns `false` (leaving series progress untouched) if snapshotting/clearing Timeline events fails.
     pub fn clear_history(&mut self, cx: &mut Context<Self>) -> bool {
+        self.flush_read_event();
         let events = match self.db.snapshot_and_clear_read_events() {
             Ok(snap) => snap,
             Err(e) => {

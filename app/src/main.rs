@@ -1729,6 +1729,10 @@ impl Root {
         self.open_reader(ev.source.clone(), ev.manga.clone(), ev.chapters.clone(), ev.index, ev.page, window, cx);
     }
 
+    fn checking(&self, cx: &App) -> bool {
+        self.check.iter().chain(self.ext_check.iter().map(|c| &c.1)).any(|c| c.read(cx).is_open())
+    }
+
     fn close_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((reader, _)) = self.reader.take() else { return };
         reader.update(cx, |r, cx| {
@@ -2145,7 +2149,7 @@ impl Root {
         }
         root.track_focus(&self.focus)
             .child(self.sidebar(window, cx))
-            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 this.touch_activity();
                 if ev.keystroke.key != "escape" {
                     return;
@@ -2169,6 +2173,10 @@ impl Root {
                     || (matches!(this.tab, Tab::Browse) && matches!(this.browse_sub, BrowseSub::Sources | BrowseSub::Migrate) && this.sources_view.update(cx, |s, cx| s.close_overlay(cx)))
                 {
                     cx.stop_propagation();
+                } else if !cfg!(target_os = "macos") && window.is_fullscreen() && !this.checking(cx) {
+                    // macOS handles Escape out of fullscreen natively.
+                    cx.stop_propagation();
+                    window.toggle_fullscreen();
                 }
             }))
             .child(div().flex_1().min_w_0().h_full().child(screen))
@@ -2179,7 +2187,7 @@ impl Root {
             .children(self.check.clone())
             .children(self.ext_check.as_ref().map(|c| c.1.clone()))
             .children(self.ext_settings.as_ref().map(|c| c.0.clone()))
-            .children((!self.check.iter().chain(self.ext_check.iter().map(|c| &c.1)).any(|c| c.read(cx).is_open())).then(|| self.banner.clone()))
+            .children((!self.checking(cx)).then(|| self.banner.clone()))
             .when_some(self.legacy_data_notice.clone(), |d, note| {
                 d.child(
                     div()

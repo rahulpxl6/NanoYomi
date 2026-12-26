@@ -321,7 +321,7 @@ pub(super) fn has_backup_data(s: &Series) -> bool {
             || !s.marks.is_empty()
             || !s.bookmarks.is_empty()
             || !s.tracks.is_empty()
-            || s.reader.as_ref().is_some_and(|r| !r.is_empty()))
+            || s.reader.as_ref().is_some_and(|r| !r.layout_is_empty()))
 }
 
 impl BackupSnapshot {

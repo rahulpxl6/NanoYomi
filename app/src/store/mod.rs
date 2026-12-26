@@ -120,6 +120,8 @@ pub struct Store {
     pub update_note: &'static str,
     history_undo: Vec<HistoryEntry>,
     history_events_undo: Vec<ReadEvent>,
+    pending_read_event: Option<ReadEvent>,
+    read_event_timer_armed: bool,
     overrides: HashMap<(String, String), SeriesOverride>,
     saved_searches: Vec<SavedSearch>,
 }
@@ -333,6 +335,8 @@ impl Store {
             update_note: "",
             history_undo: vec![],
             history_events_undo: vec![],
+            pending_read_event: None,
+            read_event_timer_armed: false,
             overrides,
             saved_searches,
         }
@@ -416,15 +420,33 @@ impl Store {
             self.history_undo.clear();
             self.history_events_undo.clear();
             if !self.data.prefs.incognito && let Some(p) = &after_progress && !cfg!(test) {
-                self.db.record_read_event(
-                    final_src.clone(),
-                    final_url.clone(),
-                    p.chapter_url.clone(),
-                    p.chapter_name.clone(),
-                    p.page,
-                    p.pages,
-                    p.at,
-                );
+                let next_ev = ReadEvent {
+                    id: 0,
+                    source: final_src.clone(),
+                    url: final_url.clone(),
+                    chapter_url: p.chapter_url.clone(),
+                    chapter_name: p.chapter_name.clone(),
+                    page: p.page,
+                    pages: p.pages,
+                    at: p.at,
+                };
+                if self.pending_read_event.as_ref().is_some_and(|prev| {
+                    prev.source != next_ev.source || prev.url != next_ev.url || prev.chapter_url != next_ev.chapter_url
+                }) {
+                    self.flush_read_event();
+                }
+                self.pending_read_event = Some(next_ev);
+                if !self.read_event_timer_armed {
+                    self.read_event_timer_armed = true;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                        let _ = this.update(cx, |store, _| {
+                            store.read_event_timer_armed = false;
+                            store.flush_read_event();
+                        });
+                    })
+                    .detach();
+                }
             }
         }
         // Re-find index after push_track() because edit_series() may retain/reorder self.data.series.
@@ -965,10 +987,26 @@ impl Store {
         self.dirty_series_keys.extend(flags.keys);
     }
 
+    /// Flushes any coalesced reading-history event to the SQLite actor immediately.
+    pub fn flush_read_event(&mut self) {
+        if let Some(ev) = self.pending_read_event.take() {
+            self.db.record_read_event(
+                ev.source,
+                ev.url,
+                ev.chapter_url,
+                ev.chapter_name,
+                ev.page,
+                ev.pages,
+                ev.at,
+            );
+        }
+    }
+
     /// Synchronously drains pending undo auto-deletes, background backup/delete threads, dirty state,
     /// and shuts down the DB writer actor after checkpointing `library.db`.
     /// Idempotent so both `on_app_quit` and `Drop` can call it.
     pub fn flush(&mut self) {
+        self.flush_read_event();
         let dirs_to_delete = self.take_library_undo_deletes();
         if !dirs_to_delete.is_empty() {
             for (id, name, title) in dirs_to_delete {

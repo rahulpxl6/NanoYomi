@@ -486,6 +486,16 @@ pub(super) fn prepare_current(conn: &mut Connection, db_path: Option<&Path>) -> 
     }
     let tx = conn.transaction()?;
     tx.execute_batch(SCHEMA)?;
+    // Idempotently add per-series reader zoom column for existing v11 databases without bumping LATEST.
+    let has_zoom: bool = tx
+        .prepare("PRAGMA table_info(reader_prefs)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|c| c == "zoom");
+    if !has_zoom {
+        tx.execute_batch("ALTER TABLE reader_prefs ADD COLUMN zoom REAL;")?;
+    }
     tx.pragma_update(None, "user_version", LATEST)?;
     tx.commit()?;
     if tables > 0 {

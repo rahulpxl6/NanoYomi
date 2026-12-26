@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS reader_prefs (
     mode TEXT NOT NULL DEFAULT '', double_page INTEGER, shift_pages INTEGER, page_gap INTEGER,
     bg TEXT NOT NULL DEFAULT '', scale TEXT NOT NULL DEFAULT '', column_w INTEGER,
     crop_borders INTEGER, split_wide INTEGER, side_padding INTEGER, warm_strength INTEGER,
-    page_layout TEXT NOT NULL DEFAULT '', rotate_wide INTEGER) WITHOUT ROWID;
+    page_layout TEXT NOT NULL DEFAULT '', rotate_wide INTEGER, zoom REAL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS read_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, url TEXT NOT NULL, chapter_url TEXT NOT NULL, chapter_name TEXT NOT NULL, page INTEGER NOT NULL, pages INTEGER NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS read_events_at ON read_events(at DESC);

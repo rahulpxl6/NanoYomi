@@ -112,6 +112,8 @@ pub struct Reader {
     chapters: Arc<Vec<Value>>,
     duplicates: Vec<bool>,
     warmed: HashSet<usize>,
+    warming: HashSet<usize>,
+    held_keys: HashSet<String>,
     queued_ahead: HashSet<usize>,
     chapter: usize,
     pages: Vec<Value>,
@@ -124,8 +126,10 @@ pub struct Reader {
     /// "", "single", "double", or "auto".
     page_layout: String,
     rotate_wide: bool,
-    /// Suppresses the next tap-zone click after a double-click zoom toggle.
-    suppress_click: bool,
+    /// Suppresses the next tap-zone/strip click after a double-click zoom toggle or drag-pan.
+    suppress_click_at: Option<Instant>,
+    /// Active click-and-drag pan gesture: `(start_mouse, start_pan, moved_past_threshold)`.
+    drag_pan: Option<(Point<Pixels>, Point<f32>, bool)>,
     /// Boundary page previews for adjacent chapters (chapter index -> decoded small thumbnail).
     adj_previews: HashMap<usize, Option<Picture>>,
     adj_fetching: HashSet<usize>,
@@ -133,9 +137,7 @@ pub struct Reader {
     panel_mode: bool,
     panel_idx: usize,
     panel_boxes: HashMap<usize, Vec<[f32; 4]>>,
-    /// Raw encoded page bytes kept briefly for current-chapter OCR and panel detection.
-    raw_pages: HashMap<usize, Arc<Vec<u8>>>,
-    /// Header-probed source `(w, h)` keyed by page key, used to budget in-flight prefetches.
+    /// Header-probed source `(w, h)` keyed by page key, used to budget in-flight prefetches and detect wide spreads.
     raw_sizes: HashMap<String, (u32, u32)>,
     /// True while the user is actively moving backward/up through pages.
     reading_up: bool,
@@ -147,6 +149,13 @@ pub struct Reader {
     ocr_text: String,
     ocr_err: String,
     ocr_anki: Option<u64>,
+    layout_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    ocr_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    scrubber_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pending_touches: std::cell::RefCell<Vec<String>>,
+    touch_flush_armed: std::cell::Cell<bool>,
+    zoom_save_gen: u64,
     /// Double mode shows the first page alone, which moves every pair after it by one.
     shift_pages: bool,
     /// Space in px between side-by-side pages (double mode) and stacked pages (vertical mode).
@@ -191,18 +200,25 @@ pub struct Reader {
     focus: FocusHandle,
     /// The overlay shows until `chrome_until`. `chrome_gen` cancels old hide timers.
     chrome: bool,
+    chrome_hover: bool,
     chrome_until: Instant,
     chrome_gen: u64,
+    last_clock: String,
     scrubbing: bool,
     menu: Option<Menu>,
     chapter_scroll: UniformListScrollHandle,
     glide: f32,
     glide_at: Instant,
-    entered_fullscreen: bool,
+    /// Mac windows can be fullscreen independently of the reader; Windows/Linux always leave on close.
+    stay_fullscreen: bool,
     refit: bool,
     decoded_for: Size<Pixels>,
+    resize_gen: u64,
+    last_effective_dbl: bool,
     /// Page zoom, apart from the app's own
     zoom: f32,
+    /// This series' remembered zoom, or `None` for the default (100%).
+    own_zoom: Option<f32>,
     /// How far the zoomed page's centre sits from the window's centre
     pan: Point<f32>,
     shown: (usize, usize),
@@ -256,8 +272,10 @@ impl Reader {
             .get(&source.id, manga["url"].as_str().unwrap_or_default())
             .and_then(|s| s.reader.clone())
             .filter(|r| !r.is_empty());
-        let per_series = override_p.is_some();
+        let per_series = override_p.as_ref().is_some_and(|r| !r.layout_is_empty());
         let ov = override_p.unwrap_or_default();
+        let own_zoom = ov.zoom.filter(|z| z.is_finite()).map(|z| z.clamp(ZOOM_MIN, ZOOM_MAX));
+        let zoom = own_zoom.unwrap_or(1.);
         let mode = if crate::demo_mode() == "vertical" {
             Mode::Vertical
         } else {
@@ -302,12 +320,16 @@ impl Reader {
             }
         })
         .detach();
+        let initial_vp = crate::titlebar::viewport(window);
+        let last_effective_dbl = mode == Mode::Paged && effective_double_for(&page_layout, double_page, initial_vp);
         let mut this = Reader {
             source,
             cache,
             store,
             manga,
             warmed: HashSet::new(),
+            warming: HashSet::new(),
+            held_keys: HashSet::new(),
             queued_ahead: HashSet::new(),
             duplicates: skipped_releases(&chapters, index, prefs.reader_skip_duplicates),
             chapters,
@@ -319,13 +341,13 @@ impl Reader {
             double_page,
             page_layout,
             rotate_wide,
-            suppress_click: false,
+            suppress_click_at: None,
+            drag_pan: None,
             adj_previews: HashMap::new(),
             adj_fetching: HashSet::new(),
             panel_mode: false,
             panel_idx: 0,
             panel_boxes: HashMap::new(),
-            raw_pages: HashMap::new(),
             raw_sizes: HashMap::new(),
             reading_up: false,
             cancel_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -334,6 +356,13 @@ impl Reader {
             ocr_text: String::new(),
             ocr_err: String::new(),
             ocr_anki: None,
+            layout_bounds: Rc::default(),
+            ocr_bounds: Rc::default(),
+            bar_bounds: Rc::default(),
+            scrubber_bounds: Rc::default(),
+            pending_touches: std::cell::RefCell::new(Vec::new()),
+            touch_flush_armed: std::cell::Cell::new(false),
+            zoom_save_gen: 0,
             shift_pages,
             page_gap,
             bg_mode,
@@ -372,35 +401,40 @@ impl Reader {
             retried: HashSet::new(),
             loading: HashMap::new(),
             generation: 0,
-            viewport: crate::titlebar::viewport(window),
+            viewport: initial_vp,
             scale: window.scale_factor(),
             status: "".into(),
             notice: None,
             bar_right: Rc::default(),
             focus,
             chrome: false,
+            chrome_hover: false,
             chrome_until: Instant::now(),
             chrome_gen: 0,
+            last_clock: String::new(),
             scrubbing: false,
             menu: None,
             chapter_scroll: UniformListScrollHandle::new(),
             glide: 0.,
             glide_at: Instant::now(),
-            entered_fullscreen: false,
+            stay_fullscreen: cfg!(target_os = "macos") && window.is_fullscreen(),
             refit: false,
-            decoded_for: crate::titlebar::viewport(window),
-            zoom: 1.,
+            decoded_for: initial_vp,
+            resize_gen: 0,
+            last_effective_dbl,
+            zoom,
+            own_zoom,
             pan: point(0., 0.),
             shown: (usize::MAX, 0),
-            decoded_zoom: 1.,
+            decoded_zoom: zoom.max(1.),
             stale: HashSet::new(),
             zoom_gen: 0,
         };
         if this.store.read(cx).prefs().reader_fullscreen && !window.is_fullscreen() {
             window.toggle_fullscreen();
-            this.entered_fullscreen = true;
             this.refit = true;
         }
+        this.start_hud_clock_timer(cx);
         this.show_chrome(Duration::from_secs(1), cx);
         this.open_chapter(index, page, cx);
         if crate::demo().is_some() {
@@ -415,39 +449,77 @@ impl Reader {
         self.schedule_hide(cx);
     }
 
-    pub fn leave_fullscreen(&mut self, window: &mut Window) {
-        if self.entered_fullscreen && window.is_fullscreen() {
+    pub fn leave_fullscreen(&self, window: &mut Window) {
+        if !self.stay_fullscreen && window.is_fullscreen() {
             window.toggle_fullscreen();
         }
-        self.entered_fullscreen = false;
     }
 
     fn effective_double_page(&self) -> bool {
         effective_double_for(&self.page_layout, self.double_page, self.viewport)
     }
 
-    fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+    fn effective_dbl(&self) -> bool {
+        self.mode == Mode::Paged && self.effective_double_page()
+    }
+
+    fn zoom_bounds(&self, cx: &App) -> (bool, f32, f32) {
         let prefs = self.store.read(cx).prefs();
         if self.mode == Mode::Vertical && prefs.reader_disable_vertical_zoom {
-            return;
+            return (true, 1., 1.);
         }
         let min_z = if prefs.reader_disable_zoom_out { 1. } else { ZOOM_MIN };
         let max_z = if prefs.reader_disable_zoom_in { 1. } else { ZOOM_MAX };
-        let zoom = zoom.clamp(min_z, max_z);
-        let ratio = zoom / self.zoom;
-        if ratio == 1. {
+        (prefs.reader_disable_zoom_in && prefs.reader_disable_zoom_out, min_z, max_z)
+    }
+
+    fn should_suppress_click(&mut self) -> bool {
+        self.suppress_click_at
+            .take()
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(450))
+    }
+
+    fn persist_series_zoom(&self, zoom: Option<f32>, cx: &mut Context<Self>) {
+        let (source, manga, chapters) = (self.source.clone(), self.manga.clone(), self.chapters.clone());
+        let url = manga["url"].as_str().unwrap_or_default();
+        // Never turn a transient browse/non-library series into a permanent DB entry just from zooming.
+        let in_library = self.store.read(cx).get(&source.id, url).is_some_and(|s| s.in_library);
+        if !in_library {
             return;
         }
-        self.zoom = zoom;
-        self.pan = point(self.pan.x * ratio, self.pan.y * ratio);
-        if self.mode == Mode::Vertical {
-            self.strip.remeasure();
-        }
-        self.chrome = true;
-        self.chrome_until = self.chrome_until.max(Instant::now() + Duration::from_secs(2));
-        self.schedule_hide(cx);
+        self.store.update(cx, |store, cx| {
+            store.update(&source.id, &source.name, &manga, cx, |s| {
+                if s.chapters.is_empty() {
+                    s.chapters = chapters;
+                }
+                if let Some(z) = zoom {
+                    s.reader.get_or_insert_with(ReaderPrefs::default).zoom = Some(z);
+                } else if let Some(r) = s.reader.as_mut() {
+                    r.zoom = None;
+                    if r.is_empty() {
+                        s.reader = None;
+                    }
+                }
+            });
+        });
+    }
 
-        // Sharpen once the zoom settles, keeping the old pictures up until the new ones arrive
+    fn schedule_persist_series_zoom(&mut self, zoom: Option<f32>, cx: &mut Context<Self>) {
+        self.zoom_save_gen += 1;
+        let zgen = self.zoom_save_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.zoom_save_gen == zgen {
+                    this.persist_series_zoom(zoom, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_zoom_sharpen(&mut self, cx: &mut Context<Self>) {
+        // Sharpen once the zoom settles, keeping the old pictures up until the new ones arrive.
         self.zoom_gen += 1;
         let generation = self.zoom_gen;
         cx.spawn(async move |this, cx| {
@@ -467,13 +539,194 @@ impl Reader {
         .detach();
     }
 
-    /// Cmd or Ctrl with the wheel zooms, and otherwise the wheel moves around a zoomed page
+    fn apply_zoom(&mut self, zoom: f32, anchor: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let (locked, min_z, max_z) = self.zoom_bounds(cx);
+        if locked {
+            return;
+        }
+        let target = zoom.clamp(min_z, max_z);
+        // Never clamp a directional zoom request in the opposite direction (e.g. zoom-out pushing <1.0 up to 1.0).
+        if (zoom > self.zoom && target < self.zoom) || (zoom < self.zoom && target > self.zoom) {
+            return;
+        }
+        let ratio = target / self.zoom;
+        if (ratio - 1.).abs() < 1e-5 {
+            return;
+        }
+        let (vw, vh) = (f32::from(self.viewport.width), f32::from(self.viewport.height));
+        let new_pan = cursor_anchor_pan(self.pan, ratio, anchor.map(|p| (f32::from(p.x), f32::from(p.y))), (vw, vh), self.mode == Mode::Vertical);
+        self.zoom = target;
+        self.pan = new_pan;
+        if self.mode == Mode::Vertical {
+            self.strip.remeasure();
+        }
+        self.chrome = true;
+        self.chrome_until = self.chrome_until.max(Instant::now() + Duration::from_secs(2));
+        self.schedule_hide(cx);
+        self.schedule_zoom_sharpen(cx);
+    }
+
+    fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        self.set_zoom_at(zoom, None, cx);
+    }
+
+    fn set_zoom_at(&mut self, zoom: f32, anchor: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let (locked, min_z, max_z) = self.zoom_bounds(cx);
+        if locked {
+            return;
+        }
+        let clamped = zoom.clamp(min_z, max_z);
+        if (zoom > self.zoom && clamped < self.zoom) || (zoom < self.zoom && clamped > self.zoom) {
+            return;
+        }
+        if (clamped - self.zoom).abs() < 1e-4 {
+            return;
+        }
+        let saved = if (clamped - 1.0).abs() < 1e-4 { None } else { Some(clamped) };
+        self.own_zoom = saved;
+        self.schedule_persist_series_zoom(saved, cx);
+        self.apply_zoom(clamped, anchor, cx);
+    }
+
+    fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        let (locked, _, _) = self.zoom_bounds(cx);
+        if locked {
+            return;
+        }
+        self.own_zoom = None;
+        self.schedule_persist_series_zoom(None, cx);
+        self.apply_zoom(1., None, cx);
+        self.pan = point(0., 0.);
+        cx.notify();
+    }
+
+    fn trigger_refit(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let dbl_now = self.effective_dbl();
+        if dbl_now != self.last_effective_dbl {
+            self.split_step = false;
+        }
+        self.last_effective_dbl = dbl_now;
+        if !self.pages.is_empty() {
+            self.release_all(window, cx);
+            self.inflight.clear();
+            self.loading.clear();
+            self.bump_generation();
+            if self.mode == Mode::Vertical {
+                self.strip.remeasure();
+            }
+            self.sync(None, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_hud_clock_timer(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(15)).await;
+                let keep_going = this.update(cx, |this, cx| {
+                    let prefs = this.store.read(cx).prefs();
+                    if !prefs.reader_hud || this.chrome || this.menu.is_some() || this.scrubbing {
+                        return;
+                    }
+                    let fmt = if prefs.time_format.is_empty() { "24h" } else { prefs.time_format.as_str() };
+                    let now_clock = crate::manga::format_clock(now_ms(), fmt);
+                    if now_clock != this.last_clock {
+                        this.last_clock = now_clock;
+                        cx.notify();
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn base_page_key(&self, i: usize) -> String {
+        let s = self.segment(i);
+        let url = self.chapters.get(s.chapter).and_then(|c| c["url"].as_str()).unwrap_or_default();
+        format!("page:{:?}:{}#{}", self.mode, url, i - s.start)
+    }
+
+    fn peek_page(&self, key: &str, cx: &mut Context<Self>) -> Option<Picture> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_millis() as u64);
+        let (pic, stale) = self.cache.read(cx).peek_stale(key, now_ms, 2_000)?;
+        if stale {
+            self.pending_touches.borrow_mut().push(key.to_string());
+            if !self.touch_flush_armed.replace(true) {
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.touch_flush_armed.set(false);
+                        let keys: Vec<String> = this.pending_touches.borrow_mut().drain(..).collect();
+                        if !keys.is_empty() {
+                            let ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0u64, |d| d.as_millis() as u64);
+                            this.cache.update(cx, |c, _| {
+                                for k in keys {
+                                    c.touch(&k, ts);
+                                }
+                            });
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        Some(pic)
+    }
+
+    fn current_page_bounds(&self, cx: &App) -> (f32, f32) {
+        let (vw, vh) = (f32::from(self.viewport.width), f32::from(self.viewport.height));
+        if self.mode == Mode::Vertical {
+            return (self.column_width() * self.zoom, vh);
+        }
+        if let Some(sz) = self.cache.read(cx).size_of(&self.key(self.page)) {
+            if self.showing_pair_ro(cx)
+                && let Some(sz2) = self.cache.read(cx).size_of(&self.key(self.page + 1))
+            {
+                let swap = self.rtl ^ self.store.read(cx).prefs().reader_invert_double;
+                let (l, r) = if swap { (sz2, sz) } else { (sz, sz2) };
+                let cm = self.store.read(cx).prefs().reader_center_margin;
+                let base_gap = if cm > 0 { cm as f32 } else { self.page_gap as f32 };
+                let (lw, rw, h) = fit_pair(l, r, base_gap, self.viewport);
+                return ((lw + rw + base_gap) * self.zoom, h * self.zoom);
+            }
+            let w = fit_with_scale(sz, self.viewport, &self.scale_mode) * self.zoom;
+            return (w, w * sz.1 as f32 / sz.0.max(1) as f32);
+        }
+        (vw * self.zoom, vh * self.zoom)
+    }
+
+    fn showing_pair_ro(&self, cx: &App) -> bool {
+        self.mode == Mode::Paged
+            && self.effective_double_page()
+            && self.page + 1 < self.pages.len()
+            && leads_pair(
+                self.page,
+                self.shift_pages,
+                self.cache.read(cx).size_of(&self.key(self.page)),
+                self.cache.read(cx).size_of(&self.key(self.page + 1)),
+            )
+    }
+
+    fn point_in_chrome(&self, pos: Point<Pixels>) -> bool {
+        self.bar_bounds.get().is_some_and(|b| b.contains(&pos))
+            || self.scrubber_bounds.get().is_some_and(|b| b.contains(&pos))
+            || self.layout_bounds.get().is_some_and(|b| b.contains(&pos))
+            || self.ocr_bounds.get().is_some_and(|b| b.contains(&pos))
+    }
+
+    /// Cmd or Ctrl with the wheel zooms around the cursor, and otherwise the wheel moves around a zoomed page.
     fn on_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
         crate::note_activity();
         let delta = ev.delta.pixel_delta(px(WHEEL_STEP), self.viewport);
         if ev.modifiers.secondary(cx) {
             cx.stop_propagation();
-            self.set_zoom(self.zoom * (f32::from(delta.y) / 600.).exp(), cx);
+            self.set_zoom_at(self.zoom * (f32::from(delta.y) / 600.).exp(), Some(ev.position), cx);
             return;
         }
         self.pan.x += f32::from(delta.x);
@@ -558,16 +811,8 @@ impl Reader {
     fn key(&self, i: usize) -> String {
         let s = self.segment(i);
         let url = self.chapters.get(s.chapter).and_then(|c| c["url"].as_str()).unwrap_or_default();
-        let dbl = self.effective_double_page();
-        let flags = if self.mode == Mode::Paged && !dbl && self.split_wide && i == self.page {
-            if self.split_step { ":b" } else { ":a" }
-        } else if self.mode == Mode::Vertical && self.split_wide {
-            if self.rtl { ":vswr" } else { ":vswl" }
-        } else if self.rotate_wide && !dbl && !self.split_wide {
-            ":rot"
-        } else {
-            ""
-        };
+        let dbl = self.effective_dbl();
+        let flags = page_key_flags(self.mode, dbl, self.split_wide, self.rotate_wide, self.rtl, i == self.page && self.split_step);
         format!("page:{:?}:{}#{}{flags}", self.mode, url, i - s.start)
     }
 
@@ -617,25 +862,31 @@ impl Reader {
         let on = !self.per_series;
         self.per_series = on;
         let (source, manga, chapters) = (self.source.clone(), self.manga.clone(), self.chapters.clone());
-        let snapshot = on.then(|| ReaderPrefs {
-            mode: match (self.mode, self.rtl) {
-                (Mode::Vertical, _) => "vertical".into(),
-                (Mode::Paged, true) => "rtl".into(),
-                (Mode::Paged, false) => "ltr".into(),
-            },
-            double_page: Some(self.double_page),
-            shift_pages: Some(self.shift_pages),
-            page_gap: Some(self.page_gap),
-            bg: self.bg_mode.clone(),
-            scale: self.scale_mode.clone(),
-            column_w: Some(self.column_w),
-            crop_borders: Some(self.crop_borders),
-            split_wide: Some(self.split_wide),
-            side_padding: Some(self.side_padding),
-            warm_strength: Some(self.warm_strength),
-            page_layout: self.page_layout.clone(),
-            rotate_wide: Some(self.rotate_wide),
-        });
+        let zoom = self.own_zoom;
+        let snapshot = if on {
+            Some(ReaderPrefs {
+                mode: match (self.mode, self.rtl) {
+                    (Mode::Vertical, _) => "vertical".into(),
+                    (Mode::Paged, true) => "rtl".into(),
+                    (Mode::Paged, false) => "ltr".into(),
+                },
+                double_page: Some(self.double_page),
+                shift_pages: Some(self.shift_pages),
+                page_gap: Some(self.page_gap),
+                bg: self.bg_mode.clone(),
+                scale: self.scale_mode.clone(),
+                column_w: Some(self.column_w),
+                crop_borders: Some(self.crop_borders),
+                split_wide: Some(self.split_wide),
+                side_padding: Some(self.side_padding),
+                warm_strength: Some(self.warm_strength),
+                page_layout: self.page_layout.clone(),
+                rotate_wide: Some(self.rotate_wide),
+                zoom,
+            })
+        } else {
+            zoom.map(|z| ReaderPrefs { zoom: Some(z), ..ReaderPrefs::default() })
+        };
         self.store.update(cx, |store, cx| {
             store.update(&source.id, &source.name, &manga, cx, |s| {
                 if s.chapters.is_empty() {
@@ -728,7 +979,10 @@ impl Reader {
         let pages = std::mem::take(&mut self.session_pages);
         let chs = std::mem::take(&mut self.session_chapters);
         let (src, url) = (self.source.id.clone(), self.manga["url"].as_str().unwrap_or_default().to_string());
-        self.store.read(cx).record_session(&src, &url, secs, pages, chs);
+        self.store.update(cx, |store, _| {
+            store.flush_read_event();
+            store.record_session(&src, &url, secs, pages, chs);
+        });
     }
 
     fn set_crop_borders(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -811,8 +1065,8 @@ impl Reader {
                 );
             }
         }
-        self.sync(Some(window), cx);
-        cx.notify();
+        self.split_step = false;
+        self.trigger_refit(Some(window), cx);
     }
 
     fn set_side_padding(&mut self, pad: u32, window: &mut Window, cx: &mut Context<Self>) {
@@ -848,12 +1102,27 @@ impl Reader {
         crate::drop_images(cx, None, old_previews);
         self.adj_fetching.clear();
         self.chapter = index;
+        self.duplicates = skipped_releases(&self.chapters, index, self.store.read(cx).prefs().reader_skip_duplicates);
+        {
+            let (dl_source, dl_title) = (self.source.clone(), self.manga["title"].as_str().unwrap_or_default().to_string());
+            cx.spawn(async move |this, cx| {
+                let dl = cx.background_executor().spawn(async move { crate::downloads::downloaded(&dl_source, &dl_title) }).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.downloaded = dl;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         self.split_step = false;
         if !self.store.read(cx).prefs().reader_keep_zoom {
-            self.zoom = 1.;
-            self.decoded_zoom = 1.;
+            let next_zoom = self.own_zoom.unwrap_or(1.);
+            self.zoom = next_zoom;
+            self.decoded_zoom = next_zoom.max(1.);
         }
+        self.auto_bg_page = usize::MAX;
         self.warmed.clear();
+        self.warming.clear();
         self.pages.clear();
         self.page = 0;
         self.segments.clear();
@@ -863,6 +1132,7 @@ impl Reader {
         self.next_failed = None;
         self.next_empty = false;
         self.raw_sizes.clear();
+        self.panel_idx = 0;
         self.panel_boxes.clear();
         self.reading_up = false;
         self.stale.clear();
@@ -1147,15 +1417,27 @@ impl Reader {
             return;
         }
         // In single-page mode with split wide spreads enabled, step across both halves first.
-        if self.mode == Mode::Paged && self.split_wide && !self.effective_double_page()
-            && self.page_size(self.page, cx).is_some_and(is_wide)
+        // Check base-key `raw_sizes` first so stepping back before `:b` decodes still detects wide spreads.
+        if self.mode == Mode::Paged
+            && self.split_wide
+            && !self.effective_dbl()
+            && self
+                .raw_sizes
+                .get(&self.base_page_key(self.page))
+                .copied()
+                .or_else(|| self.page_size(self.page, cx))
+                .is_some_and(is_wide)
         {
             if delta > 0 && !self.split_step {
                 self.split_step = true;
+                self.pan = point(0., 0.);
+                self.shown = (usize::MAX, 0);
                 self.sync(Some(window), cx);
                 return cx.notify();
             } else if delta < 0 && self.split_step {
                 self.split_step = false;
+                self.pan = point(0., 0.);
+                self.shown = (usize::MAX, 0);
                 self.sync(Some(window), cx);
                 return cx.notify();
             }
@@ -1173,6 +1455,9 @@ impl Reader {
             self.split_step = false;
             self.status = "Loading page…".into();
             self.sync(Some(window), cx);
+            if self.panel_mode {
+                self.ensure_panels_for(self.page, cx);
+            }
             cx.notify();
         }
     }
@@ -1183,26 +1468,43 @@ impl Reader {
         if self.panel_mode {
             self.ensure_panels_for(self.page, cx);
         } else {
-            self.zoom = 1.;
+            self.zoom = self.own_zoom.unwrap_or(1.);
             self.pan = point(0., 0.);
+            self.shown = (usize::MAX, 0);
+            self.schedule_zoom_sharpen(cx);
         }
         cx.notify();
     }
 
     fn ensure_panels_for(&mut self, page_ix: usize, cx: &mut Context<Self>) {
         if self.panel_boxes.contains_key(&page_ix) {
+            if self.panel_mode && self.page == page_ix {
+                self.apply_active_panel_frame(cx);
+            }
             return;
         }
-        let Some(raw) = self.raw_pages.get(&page_ix).cloned() else { return };
+        let Some(page) = self.pages.get(page_ix).cloned() else { return };
+        let cache_key = page.to_string();
+        let source = self.source.for_chapter(&page);
+        let incognito = self.store.read(cx).prefs().incognito;
+        let session = page_cache::incognito_session();
         let rtl = self.rtl;
         let generation = self.generation;
         let cancel = self.cancel_token(generation);
-        let tall = images::is_tall_estimate(raw.len(), self.raw_sizes.get(&self.key(page_ix)).copied());
+        let known_dims = self.raw_sizes.get(&self.base_page_key(page_ix)).copied();
         cx.spawn(async move |this, cx| {
-            let boxes = images::run_job(images::Priority::PanelOcr, cancel, tall, move || {
-                Ok(images::open_image(&raw)
-                    .map(|img| images::detect_panels(&img, rtl))
-                    .unwrap_or_else(|_| vec![[0., 0., 1., 1.]]))
+            let Ok(raw) = load_raw_bytes(page, source, incognito, session, cancel.clone(), cx).await else { return };
+            let tall = images::is_tall_estimate(raw.len(), known_dims);
+            let boxes = images::run_job(images::Priority::PanelOcr, cancel.clone(), tall, move || {
+                match images::open_image(&raw) {
+                    Ok(img) => Ok(images::detect_panels(&img, rtl)),
+                    Err(e) => {
+                        if e != "cancelled" {
+                            page_cache::remove(&cache_key);
+                        }
+                        Ok(vec![[0., 0., 1., 1.]])
+                    }
+                }
             })
             .await;
             let Ok(boxes) = boxes else { return };
@@ -1212,7 +1514,7 @@ impl Reader {
                 }
                 this.panel_boxes.insert(page_ix, boxes);
                 if this.panel_mode && this.page == page_ix {
-                    this.apply_active_panel_frame();
+                    this.apply_active_panel_frame(cx);
                 }
                 cx.notify();
             });
@@ -1220,17 +1522,30 @@ impl Reader {
         .detach();
     }
 
-    fn apply_active_panel_frame(&mut self) {
+    fn apply_active_panel_frame(&mut self, cx: &mut Context<Self>) {
         let Some(boxes) = self.panel_boxes.get(&self.page) else { return };
         let Some(&[nx, ny, nw, nh]) = boxes.get(self.panel_idx.min(boxes.len().saturating_sub(1))) else { return };
-        let vw = f32::from(self.viewport.width).max(1.);
-        let vh = f32::from(self.viewport.height).max(1.);
-        let zoom = (0.92 / nw.max(0.18)).min(0.92 / nh.max(0.18)).clamp(1.0, ZOOM_MAX);
-        self.zoom = zoom;
+        let (locked, min_z, max_z) = self.zoom_bounds(cx);
+        let (vw, vh) = (f32::from(self.viewport.width).max(1.), f32::from(self.viewport.height).max(1.));
+        let page_sz = self
+            .page_size(self.page, cx)
+            .or_else(|| self.raw_sizes.get(&self.base_page_key(self.page)).copied())
+            .unwrap_or((vw as u32, vh as u32));
+        let disp_w = fit_with_scale(page_sz, self.viewport, &self.scale_mode).max(1.);
+        let disp_h = (disp_w * page_sz.1 as f32 / page_sz.0.max(1) as f32).max(1.);
+        let target_zoom = if locked {
+            self.zoom
+        } else {
+            ((0.92 * vw) / (nw.max(0.18) * disp_w))
+                .min((0.92 * vh) / (nh.max(0.18) * disp_h))
+                .clamp(min_z.max(1.0), max_z)
+        };
+        self.zoom = target_zoom;
         let cx_norm = nx + nw * 0.5;
         let cy_norm = ny + nh * 0.5;
-        self.pan.x = (0.5 - cx_norm) * vw * zoom * 0.65;
-        self.pan.y = (0.5 - cy_norm) * vh * zoom * 0.65;
+        self.pan.x = clamp_pan((0.5 - cx_norm) * disp_w * target_zoom, disp_w * target_zoom, vw);
+        self.pan.y = clamp_pan((0.5 - cy_norm) * disp_h * target_zoom, disp_h * target_zoom, vh);
+        self.schedule_zoom_sharpen(cx);
     }
 
     fn run_ocr(&mut self, cx: &mut Context<Self>) {
@@ -1239,20 +1554,41 @@ impl Reader {
         self.ocr_err.clear();
         self.ocr_text.clear();
         let page_ix = self.page;
-        let raw_opt = self.raw_pages.get(&page_ix).cloned();
-        let lang = self.store.read(cx).prefs().ocr_lang.clone();
-        let Some(raw) = raw_opt else {
+        let Some(page) = self.pages.get(page_ix).cloned() else {
             self.ocr_loading = false;
-            self.ocr_err = "Page bytes not cached yet — wait for the page to finish loading.".into();
+            self.ocr_err = "Page not loaded yet.".into();
             return cx.notify();
         };
+        let cache_key = page.to_string();
+        let source = self.source.for_chapter(&page);
+        let prefs = self.store.read(cx).prefs();
+        let (lang, incognito) = (prefs.ocr_lang.clone(), prefs.incognito);
+        let session = page_cache::incognito_session();
+        let known_dims = self.raw_sizes.get(&self.base_page_key(page_ix)).copied();
         cx.notify();
         let generation = self.generation;
         let cancel = self.cancel_token(generation);
-        let tall = images::is_tall_estimate(raw.len(), self.raw_sizes.get(&self.key(page_ix)).copied());
         cx.spawn(async move |this, cx| {
+            let raw = match load_raw_bytes(page, source, incognito, session, cancel.clone(), cx).await {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.generation == generation {
+                            this.ocr_loading = false;
+                            this.ocr_err = format!("Couldn't read page bytes: {e}");
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
+            let tall = images::is_tall_estimate(raw.len(), known_dims);
             let text_task = images::run_job(images::Priority::PanelOcr, cancel, tall, move || {
-                crate::ocr::recognize_bytes(&raw, &lang)
+                let res = crate::ocr::recognize_bytes(&raw, &lang);
+                if let Err(e) = &res && e.starts_with("Decode image failed:") {
+                    page_cache::remove(&cache_key);
+                }
+                res
             });
             let anki_task = cx.background_executor().spawn(async move { crate::ocr::anki_version() });
             let (res, anki) = futures::join!(text_task, anki_task);
@@ -1284,7 +1620,7 @@ impl Reader {
                 let next_p = self.panel_idx as isize + delta;
                 if next_p >= 0 && (next_p as usize) < boxes.len() {
                     self.panel_idx = next_p as usize;
-                    self.apply_active_panel_frame();
+                    self.apply_active_panel_frame(cx);
                     cx.notify();
                     return;
                 }
@@ -1305,6 +1641,9 @@ impl Reader {
                 self.page = next;
                 self.status = "Loading page…".into();
                 self.sync(Some(window), cx);
+                if self.panel_mode {
+                    self.ensure_panels_for(self.page, cx);
+                }
                 cx.notify();
             }
         } else if delta < 0 {
@@ -1319,6 +1658,9 @@ impl Reader {
                 self.page = double_step_back(self.page, self.shift_pages, prev, prev2);
                 self.status = "Loading page…".into();
                 self.sync(Some(window), cx);
+                if self.panel_mode {
+                    self.ensure_panels_for(self.page, cx);
+                }
                 cx.notify();
             }
         }
@@ -1363,13 +1705,34 @@ impl Reader {
 
     /// Paged, left to right or right to left.
     fn set_direction(&mut self, rtl: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode == Mode::Vertical {
+        let switched_mode = self.mode == Mode::Vertical;
+        if switched_mode {
+            // Set `rtl` first so `toggle_mode` saves, bumps generation, and fetches once with the new direction.
+            self.rtl = rtl;
+            self.panel_idx = 0;
+            self.panel_boxes.clear();
             self.toggle_mode(window, cx);
+            let mode_str = if rtl { "rtl" } else { "ltr" };
+            self.save_layout_pref(cx, |p| p.right_to_left = rtl, |r| r.mode = mode_str.into());
+            if self.panel_mode && !self.pages.is_empty() {
+                self.ensure_panels_for(self.page, cx);
+            }
+        } else if self.rtl != rtl {
+            self.rtl = rtl;
+            self.split_step = false;
+            self.panel_idx = 0;
+            self.panel_boxes.clear();
+            let mode_str = if rtl { "rtl" } else { "ltr" };
+            self.save_layout_pref(cx, |p| p.right_to_left = rtl, |r| r.mode = mode_str.into());
+            self.trigger_refit(Some(window), cx);
+            if self.panel_mode && !self.pages.is_empty() {
+                self.ensure_panels_for(self.page, cx);
+            }
+        } else {
+            let mode_str = if rtl { "rtl" } else { "ltr" };
+            self.save_layout_pref(cx, |p| p.right_to_left = rtl, |r| r.mode = mode_str.into());
+            cx.notify();
         }
-        self.rtl = rtl;
-        let mode_str = if rtl { "rtl" } else { "ltr" };
-        self.save_layout_pref(cx, |p| p.right_to_left = rtl, |r| r.mode = mode_str.into());
-        cx.notify();
     }
 
     fn toggle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1379,10 +1742,19 @@ impl Reader {
         self.strip_gen += 1;
         self.next_loading = false;
         self.next_failed = None;
+        self.split_step = false;
+        self.panel_idx = 0;
+        self.panel_boxes.clear();
+        self.auto_bg_page = usize::MAX;
+        if self.panel_mode && self.mode == Mode::Vertical {
+            self.zoom = self.own_zoom.unwrap_or(1.);
+            self.pan = point(0., 0.);
+        }
         if self.mode == Mode::Paged && !self.pages.is_empty() {
             let seg = self.segment(self.page);
             let local_page = self.page.saturating_sub(seg.start);
             self.warmed.clear();
+            self.warming.clear();
             self.pages = self.pages.drain(seg.start..seg.start + seg.len).collect();
             self.segments = vec![Segment { chapter: seg.chapter, start: 0, len: self.pages.len() }];
             self.chapter = seg.chapter;
@@ -1391,8 +1763,10 @@ impl Reader {
         let vertical = self.mode == Mode::Vertical;
         let mode_str = if vertical { "vertical" } else if self.rtl { "rtl" } else { "ltr" };
         self.save_layout_pref(cx, |p| p.vertical_reader = vertical, |r| r.mode = mode_str.into());
+        self.last_effective_dbl = self.effective_dbl();
         self.stale.clear();
         self.inflight.clear();
+        self.warming.clear();
         self.loading.clear();
         self.bump_generation();
         self.glide = 0.;
@@ -1414,7 +1788,15 @@ impl Reader {
         let (behind, ahead) = self.window_for(preload);
         let lo = self.page.saturating_sub(behind);
         let hi = (self.page + ahead).min(len - 1);
-        let outside: Vec<String> = (0..len).filter(|i| *i < lo || *i > hi).map(|i| self.key(i)).collect();
+        let keep: HashSet<String> = (lo..=hi).map(|i| self.key(i)).collect();
+        let outside: Vec<String> = (0..len)
+            .filter(|i| *i < lo || *i > hi)
+            .map(|i| self.key(i))
+            .chain(self.held_keys.iter().filter(|k| !keep.contains(*k)).cloned())
+            .collect();
+        for k in &outside {
+            self.held_keys.remove(k);
+        }
         let released: Vec<_> =
             self.cache.update(cx, |c, _| outside.iter().filter_map(|k| c.remove(k)).flat_map(|p| p.to_vec()).collect());
         drop_images(cx, window, released);
@@ -1463,7 +1845,6 @@ impl Reader {
             };
             self.inflight.insert(i);
             self.fetched.insert(i);
-            self.warmed.insert(i);
             self.fetch_page(i, false, cx);
         }
         // Use a single idle slot for compressed pages. Never decode a whole chapter into GPU memory.
@@ -1472,11 +1853,14 @@ impl Reader {
             let seg = self.segment(self.page);
             let end = seg.start + seg.len;
             let next = (self.page..end).chain(seg.start..self.page).find(|&i| {
-                !self.warmed.contains(&i) && self.pages[i]["local"].is_null() && self.pages[i]["local_archive"].is_null()
+                !self.warmed.contains(&i)
+                    && !self.warming.contains(&i)
+                    && self.pages[i]["local"].is_null()
+                    && self.pages[i]["local_archive"].is_null()
             });
             if let Some(i) = next {
                 self.inflight.insert(i);
-                self.warmed.insert(i);
+                self.warming.insert(i);
                 self.fetch_page(i, true, cx);
             }
         }
@@ -1629,7 +2013,8 @@ impl Reader {
         if let Some(bytes) = cache.bytes_of(&key) {
             return Some(bytes);
         }
-        let &(w, h) = self.raw_sizes.get(&key)?;
+        let base_key = self.base_page_key(i);
+        let &(w, h) = self.raw_sizes.get(&base_key)?;
         let (wf, hf) = (w as f32, h as f32);
         let scale = (max_w / wf.max(1.)).min(max_h / hf.max(1.)).min(1.);
         Some((wf * hf * scale * scale * 4.) as usize)
@@ -1661,15 +2046,19 @@ impl Reader {
         let incognito = self.store.read(cx).prefs().incognito;
         let filter = images::Filter::from_pref(&self.store.read(cx).prefs().reader_tint);
         let crop = self.crop_borders;
-        let dbl = self.effective_double_page();
-        let split_half = (mode == Mode::Paged && !dbl && self.split_wide && i == self.page)
-            .then_some(if self.rtl { self.split_step } else { !self.split_step });
+        let dbl = self.effective_dbl();
+        let split_half = (mode == Mode::Paged && !dbl && self.split_wide)
+            .then_some({
+                let second = i == self.page && self.split_step;
+                if self.rtl { second } else { !second }
+            });
         let v_split_wide = self.split_wide;
         let v_rtl = self.rtl;
         let rotate_wide = self.rotate_wide && !dbl && !self.split_wide;
+        let vp = (f32::from(self.viewport.width), f32::from(self.viewport.height));
         let session = page_cache::incognito_session();
         cx.spawn(async move |this, cx| {
-            type PageLoadResult = Result<Option<(Picture, Arc<Vec<u8>>, Option<(u32, u32)>)>, String>;
+            type PageLoadResult = Result<Option<(Picture, Option<(u32, u32)>)>, String>;
             let result: PageLoadResult = async {
                 let cache_key = page.to_string();
                 let k = cache_key.clone();
@@ -1708,11 +2097,7 @@ impl Reader {
                     }
                 };
                 if cache_only { return Ok(None) }
-                let raw_keep = Arc::new(bytes.clone());
-                let dims = cx.background_executor().spawn({
-                    let probe = raw_keep.clone();
-                    async move { images::image_dimensions(&probe) }
-                }).await;
+                let dims = images::image_dimensions(&bytes);
                 let res = match mode {
                     Mode::Paged => {
                         images::decode_bytes_with_priority_and_dims(
@@ -1730,7 +2115,7 @@ impl Reader {
                             dims,
                             priority,
                             cancel,
-                            images::fit_width_tiled(w.max(1.) as u32, filter, crop, split_tall, v_split_wide, v_rtl, rotate_wide, tile_cap),
+                            images::fit_width_tiled(w.max(1.) as u32, filter, crop, split_tall, v_split_wide, v_rtl, rotate_wide, vp, tile_cap),
                         )
                         .await
                     }
@@ -1738,7 +2123,7 @@ impl Reader {
                 if let Err(e) = &res && e != "cancelled" && e != "decode queue busy" {
                     page_cache::remove(&cache_key); // an error page, not an image
                 }
-                res.map(|pic| Some((pic, raw_keep, dims)))
+                res.map(|pic| Some((pic, dims)))
             }
             .await;
             if crate::demo().is_some() {
@@ -1750,27 +2135,32 @@ impl Reader {
                 }
                 this.inflight.remove(&i);
                 if cache_only {
+                    this.warming.remove(&i);
+                    if result.is_ok() {
+                        this.warmed.insert(i);
+                    }
                     this.load_next(cx);
                     return;
                 }
                 let (behind, ahead) = this.window_for(this.store.read(cx).prefs().reader_preload);
                 match result {
-                    Ok(Some((picture, raw_keep, dims))) if i + behind >= this.page && i <= this.page + ahead => {
+                    Ok(Some((picture, dims))) if i + behind >= this.page && i <= this.page + ahead => {
+                        this.warmed.insert(i);
                         this.stale.remove(&i);
                         if let Some(d) = dims {
-                            this.raw_sizes.insert(key.clone(), d);
+                            let base_key = this.base_page_key(i);
+                            this.raw_sizes.insert(base_key, d);
                             if this.raw_sizes.len() > 256 {
                                 let lo = this.page.saturating_sub(behind.max(16));
                                 let hi = (this.page + ahead.max(32)).min(this.pages.len().saturating_sub(1));
-                                let keep_keys: HashSet<String> = (lo..=hi).map(|idx| this.key(idx)).collect();
+                                let keep_keys: HashSet<String> = (lo..=hi).map(|idx| this.base_page_key(idx)).collect();
                                 this.raw_sizes.retain(|k, _| keep_keys.contains(k));
                             }
                         }
-                        this.raw_pages.insert(i, raw_keep);
-                        this.raw_pages.retain(|&idx, _| idx + behind >= this.page && idx <= this.page + ahead);
+                        this.held_keys.insert(key.clone());
                         let evicted = this.cache.update(cx, |c, _| c.insert(key, picture));
                         drop_images(cx, None, evicted);
-                        if this.panel_mode && i == this.page {
+                        if this.panel_mode && (i == this.page || i == this.page + 1) {
                             this.ensure_panels_for(i, cx);
                         }
                         if this.mode == Mode::Vertical {
@@ -1830,7 +2220,10 @@ impl Reader {
     }
 
     pub fn release_all(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let keys: Vec<String> = (0..self.pages.len()).map(|i| self.key(i)).collect();
+        let mut keys: HashSet<String> = std::mem::take(&mut self.held_keys);
+        for i in 0..self.pages.len() {
+            keys.insert(self.key(i));
+        }
         let released: Vec<_> =
             self.cache.update(cx, |c, _| keys.iter().filter_map(|k| c.remove(k)).flat_map(|p| p.to_vec()).collect());
         drop_images(cx, window, released);
@@ -1928,25 +2321,20 @@ impl Reader {
     }
 
     fn toggle_double_tap_zoom(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let prefs = self.store.read(cx).prefs();
-        if self.mode == Mode::Vertical && prefs.reader_disable_vertical_zoom {
+        let (locked, min_z, max_z) = self.zoom_bounds(cx);
+        if locked {
             return;
         }
         let target: f32 = if self.zoom > 1.05 { 1. } else { 2. };
-        let min_z = if prefs.reader_disable_zoom_out { 1. } else { ZOOM_MIN };
-        let max_z = if prefs.reader_disable_zoom_in { 1. } else { ZOOM_MAX };
         let clamped = target.clamp(min_z, max_z);
         if (clamped - self.zoom).abs() < 0.01 {
             return;
         }
-        let (vw, vh) = (f32::from(self.viewport.width), f32::from(self.viewport.height));
-        let next_pan = if clamped > 1.05 {
-            point((vw / 2. - f32::from(pos.x)) * (clamped - 1.), (vh / 2. - f32::from(pos.y)) * (clamped - 1.))
-        } else {
-            point(0., 0.)
-        };
-        self.set_zoom(clamped, cx);
-        self.pan = next_pan;
+        // Double-tap zoom is transient (does not overwrite saved per-series zoom) and anchored at click position.
+        self.apply_zoom(clamped, (clamped > 1.05).then_some(pos), cx);
+        if clamped <= 1.05 {
+            self.pan = point(0., 0.);
+        }
     }
 
     fn scrub_to(&mut self, pos: Point<Pixels>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1971,8 +2359,12 @@ impl Reader {
         match self.mode {
             Mode::Paged => {
                 self.page = i;
+                self.split_step = false;
                 self.status = "Loading page…".into();
                 self.sync(Some(window), cx);
+                if self.panel_mode {
+                    self.ensure_panels_for(self.page, cx);
+                }
             }
             Mode::Vertical => self.strip.scroll_to(ListOffset { item_ix: i, offset_in_item: px(0.) }),
         }
@@ -2047,11 +2439,35 @@ impl Reader {
         let track = if vertical { track.w(crate::u(20.)).h_full() } else { track.h(crate::u(20.)).w(px(length)) };
         let pad = crate::u(10.);
         let hover = cx.listener(|this, hovered: &bool, _, cx| {
+            this.chrome_hover = *hovered;
             if *hovered {
-                this.extend_chrome(cx)
+                this.extend_chrome(cx);
+            } else {
+                this.auto_scroll_at = Instant::now();
             }
         });
-        let bar = div().id("scrubber").on_hover(hover).flex().p(pad).rounded(crate::u(20.)).bg(theme::with_alpha(theme::surface(), 0xD8)).child(track);
+        let scrubber_bounds = self.scrubber_bounds.clone();
+        let bar = div()
+            .id("scrubber")
+            .relative()
+            .child(
+                canvas(
+                    move |b, _, _| {
+                        scrubber_bounds.set(Some(b));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .on_hover(hover)
+            .flex()
+            .p(pad)
+            .rounded(crate::u(20.))
+            .bg(theme::with_alpha(theme::surface(), 0xD8))
+            .child(track);
         if vertical {
             bar.absolute().right(crate::u(16.)).top(crate::u(72.) - pad).bottom(crate::u(112.) - pad).into_any_element()
         } else {
@@ -2059,10 +2475,24 @@ impl Reader {
         }
     }
 
+    fn filtered_chapters(&self) -> Vec<usize> {
+        let q = &self.chapter_query;
+        (0..self.chapters.len())
+            .filter(|&i| q.is_empty() || self.chapters[i]["name"].as_str().unwrap_or("").to_lowercase().contains(q.as_str()))
+            .collect()
+    }
+
     fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
+        if self.menu != Some(Menu::Layout) {
+            self.layout_bounds.set(None);
+        }
         match self.menu {
-            Some(Menu::Chapters) => self.chapter_scroll.scroll_to_item(self.chapter, ScrollStrategy::Center),
+            Some(Menu::Chapters) => {
+                if let Some(pos) = self.filtered_chapters().iter().position(|&i| i == self.chapter) {
+                    self.chapter_scroll.scroll_to_item(pos, ScrollStrategy::Center);
+                }
+            }
             Some(_) => {}
             None => self.show_chrome(Duration::from_secs(3), cx),
         }
@@ -2377,6 +2807,7 @@ impl Reader {
                 rows
             }
         };
+        let layout_bounds = self.layout_bounds.clone();
         let panel = panel("layout-menu")
             .bg(theme::with_alpha(theme::surface(), 0xEE))
             .w(crate::u(410.))
@@ -2392,21 +2823,55 @@ impl Reader {
             .child(tabs)
             .child(div().h(px(1.)).bg(rgb(theme::rule())))
             .children(content);
-        // Anchor bottom-right above the bar so the manga artwork stays unobstructed.
+        // Track `layout_bounds` on the outer non-scrolling container so scrolling content never shrinks hit testing.
         div()
             .absolute()
             .right(crate::u(if paged { 28. } else { 72. }))
             .bottom(crate::u(84.))
-            .child(panel)
+            .child(
+                div()
+                    .relative()
+                    .child(panel)
+                    .child(
+                        canvas(
+                            move |b, _, _| {
+                                layout_bounds.set(Some(b));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    ),
+            )
             .into_any_element()
     }
 
     fn keys_panel(&self) -> AnyElement {
         let moves: &[(&str, &str)] = match self.mode {
-            Mode::Paged => &[("Turn the page", "← →")],
+            Mode::Paged => &[
+                ("Turn the page", "← →"),
+                ("Single page step", "Shift+←/→"),
+                ("Double page", "D"),
+                ("Shift pair offset", "O"),
+            ],
             Mode::Vertical => &[("Scroll", "↑ ↓ / W S"), ("Auto-scroll", "A"), ("Change chapter", "← →")],
         };
-        let rest = [("First / last page", "Home / End"), ("Guided panels", "P"), ("OCR / Dictionary", "T"), ("Bookmark chapter", "M"), ("Corner HUD", "H"), ("Zoom", "+ −"), ("Reset zoom", "0"), ("Full screen", "F / F11"), ("Open in browser", "B"), ("Close", "esc")];
+        let rest = [
+            ("Toggle vertical / paged", "V"),
+            ("Cycle page gap", "G"),
+            ("First / last page", "Home / End"),
+            ("Guided panels", "P"),
+            ("OCR / Dictionary", "T"),
+            ("Bookmark chapter", "M"),
+            ("Corner HUD", "H"),
+            ("Zoom", "+ −"),
+            ("Reset zoom", "0"),
+            ("Full screen", "F / F11"),
+            ("Open in browser", "B"),
+            ("Close", "esc"),
+        ];
         panel("keys-menu")
             .absolute()
             .right(crate::u(28.))
@@ -2432,10 +2897,7 @@ impl Reader {
 
     fn chapter_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let current = self.chapter;
-        let q = self.chapter_query.clone();
-        let filtered: Vec<usize> = (0..self.chapters.len())
-            .filter(|&i| q.is_empty() || self.chapters[i]["name"].as_str().unwrap_or("").to_lowercase().contains(&q))
-            .collect();
+        let filtered = self.filtered_chapters();
         let (read_urls, bookmarks): (HashSet<String>, std::collections::BTreeSet<String>) = self
             .store
             .read(cx)
@@ -2523,7 +2985,6 @@ impl Reader {
                                     .read(cx)
                                     .get(&this.source.id, this.manga["url"].as_str().unwrap_or_default())
                                     .map_or(0, |s| s.resume_page_with(url, preserve));
-                                this.duplicates = skipped_releases(&this.chapters, i, this.store.read(cx).prefs().reader_skip_duplicates);
                                 this.open_chapter(i, page, cx);
                                 this.show_chrome(Duration::from_secs(3), cx);
                             }))
@@ -2557,10 +3018,11 @@ impl Reader {
         match (self.mode, ev.keystroke.key.as_str()) {
             (_, "=" | "+") => self.set_zoom(self.zoom + ZOOM_STEP, cx),
             (_, "-") => self.set_zoom(self.zoom - ZOOM_STEP, cx),
-            (_, "0") => self.set_zoom(1., cx),
+            (_, "0") => self.reset_zoom(cx),
             (_, "escape") => {
                 if self.ocr_open {
                     self.ocr_open = false;
+                    self.ocr_bounds.set(None);
                     cx.notify();
                 } else if self.auto_scrolling {
                     self.auto_scrolling = false;
@@ -2584,6 +3046,7 @@ impl Reader {
             (_, "t") if !ev.is_held => {
                 if self.ocr_open {
                     self.ocr_open = false;
+                    self.ocr_bounds.set(None);
                     cx.notify();
                 } else {
                     self.run_ocr(cx);
@@ -2601,15 +3064,23 @@ impl Reader {
             (Mode::Paged, "home") => {
                 self.reading_up = false;
                 self.page = 0;
+                self.split_step = false;
                 self.pan = point(0., 0.);
                 self.sync(Some(window), cx);
+                if self.panel_mode {
+                    self.ensure_panels_for(self.page, cx);
+                }
                 cx.notify();
             }
             (Mode::Paged, "end") if !self.pages.is_empty() => {
                 self.reading_up = false;
+                self.split_step = false;
                 self.page = if self.effective_double_page() { last_lead(self.pages.len(), self.shift_pages) } else { self.pages.len() - 1 };
                 self.pan = point(0., 0.);
                 self.sync(Some(window), cx);
+                if self.panel_mode {
+                    self.ensure_panels_for(self.page, cx);
+                }
                 cx.notify();
             }
             (Mode::Vertical, "home") => {
@@ -2771,7 +3242,7 @@ impl Reader {
                 )
                 .into_any_element();
         }
-        let body = match self.cache.update(cx, |c, _| c.get(&self.key(ix))) {
+        let body = match self.peek_page(&self.key(ix), cx) {
             Some(picture) => picture_element(&picture, col).into_any_element(),
             None => {
                 let seg = self.segment(ix);
@@ -3203,9 +3674,33 @@ fn picture_element(picture: &Picture, width: f32) -> impl IntoElement {
 
 impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.viewport = crate::titlebar::viewport(window);
-        self.scale = window.scale_factor();
+        let new_vp = crate::titlebar::viewport(window);
+        let new_scale = window.scale_factor();
+        let dpi_changed = (new_scale - self.scale).abs() > 0.01;
+        self.viewport = new_vp;
+        self.scale = new_scale;
+        if self.menu != Some(Menu::Layout) {
+            self.layout_bounds.set(None);
+        }
+        if !self.ocr_open {
+            self.ocr_bounds.set(None);
+        }
+        if !self.chrome {
+            self.bar_bounds.set(None);
+            self.scrubber_bounds.set(None);
+        }
         let len = self.pages.len();
+
+        if dpi_changed {
+            self.decoded_for = new_vp;
+            self.refit = false;
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.trigger_refit(None, cx);
+                });
+            })
+            .detach();
+        }
 
         if self.glide != 0. {
             let now = Instant::now();
@@ -3219,48 +3714,83 @@ impl Render for Reader {
                 window.request_animation_frame();
             }
         }
+        let at_end = self.mode == Mode::Vertical
+            && len > 0
+            && self.strip.bounds_for_item(len).is_some_and(|b| b.bottom() <= self.strip.viewport_bounds().bottom() + px(1.));
         if self.auto_scrolling && self.mode == Mode::Vertical && len > 0 {
-            let now = Instant::now();
-            let dt = now.duration_since(self.auto_scroll_at).as_secs_f32().min(0.1);
-            self.auto_scroll_at = now;
-            let speed = resolved_scroll_speed(self.store.read(cx).prefs().auto_scroll_speed);
-            self.auto_scroll_acc += speed * dt;
-            if self.auto_scroll_acc >= 0.5 {
-                let delta = self.auto_scroll_acc;
-                self.auto_scroll_acc = 0.;
-                self.strip.scroll_by(px(delta));
+            let paused = self.menu.is_some() || self.scrubbing || self.chrome_hover || self.ocr_open;
+            if paused {
+                self.auto_scroll_at = Instant::now();
+            } else {
+                let last_chapter = self.segments.last().map_or(self.chapter, |s| s.chapter);
+                let stop_here = at_end
+                    && !self.next_loading
+                    && (self.next_failed.is_some()
+                        || self.store.read(cx).prefs().reader_always_transition
+                        || self.adjacent(last_chapter, true, cx).is_none());
+                if stop_here {
+                    self.auto_scrolling = false;
+                    self.auto_scroll_acc = 0.;
+                } else {
+                    let now = Instant::now();
+                    let dt = now.duration_since(self.auto_scroll_at).as_secs_f32().min(0.05);
+                    self.auto_scroll_at = now;
+                    let speed = resolved_scroll_speed(self.store.read(cx).prefs().auto_scroll_speed);
+                    self.auto_scroll_acc += speed * dt;
+                    if self.auto_scroll_acc >= 0.5 {
+                        let delta = self.auto_scroll_acc;
+                        self.auto_scroll_acc = 0.;
+                        self.strip.scroll_by(px(delta));
+                    }
+                    window.request_animation_frame();
+                }
             }
-            window.request_animation_frame();
         }
         if self.bg_mode == "auto" && self.auto_bg_page != self.page && len > 0
-            && let Some(pic) = self.cache.update(cx, |c, _| c.get(&self.key(self.page)))
+            && let Some(pic) = self.peek_page(&self.key(self.page), cx)
             && let Some(first) = pic.first()
         {
             self.auto_bg = theme::edge_color(first);
             self.auto_bg_page = self.page;
         }
 
-        // Pages decode to fit the window, so redo them once fullscreen has its size
-        if self.refit && window.is_fullscreen() && self.viewport != self.decoded_for {
-            self.refit = false;
-            self.decoded_for = self.viewport;
-            if len > 0 {
-                self.release_all(Some(window), cx);
-                self.inflight.clear();
-                self.bump_generation();
-                self.sync(Some(window), cx);
+        // Pages decode to fit the window; defer refits out of `render()` (immediately on fullscreen change, debounced on resize).
+        if !dpi_changed && self.viewport != self.decoded_for {
+            if self.refit {
+                self.refit = false;
+                self.decoded_for = self.viewport;
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.trigger_refit(None, cx);
+                    });
+                })
+                .detach();
+            } else {
+                self.resize_gen += 1;
+                let rgen = self.resize_gen;
+                let target_vp = self.viewport;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(180)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.resize_gen == rgen && this.viewport == target_vp && this.viewport != this.decoded_for {
+                            this.decoded_for = this.viewport;
+                            let dbl_now = this.effective_dbl();
+                            if dbl_now != this.last_effective_dbl {
+                                this.split_step = false;
+                            }
+                            this.trigger_refit(None, cx);
+                        }
+                    });
+                })
+                .detach();
             }
         }
 
         // A newly turned page starts at its top, center, or fit position depending on zoom_start.
-        if self.shown != (self.chapter, self.page) {
+        if !self.panel_mode && self.shown != (self.chapter, self.page) {
             self.shown = (self.chapter, self.page);
             let zs = self.store.read(cx).prefs().reader_zoom_start.clone();
-            self.pan.y = match zs.as_str() {
-                "center" => 0.,
-                "fit" if self.zoom <= 1.001 => 0.,
-                _ => 1e9,
-            };
+            self.pan.y = zoom_start_pan_y(&zs, self.zoom);
         }
         if self.mode == Mode::Vertical {
             self.pan.x = clamp_pan(self.pan.x, self.column_width() * self.zoom, f32::from(self.viewport.width));
@@ -3269,7 +3799,6 @@ impl Render for Reader {
         // In vertical mode the reading position is the page at the top.
         if self.mode == Mode::Vertical && len > 0 {
             let viewport_bottom = self.strip.viewport_bounds().bottom() + px(1.);
-            let at_end = self.strip.bounds_for_item(len).is_some_and(|b| b.bottom() <= viewport_bottom);
             let top = if at_end { len - 1 } else { self.strip.logical_scroll_top().item_ix.min(len - 1) };
             let mut last_on_screen = top;
             for seg in &self.segments {
@@ -3301,9 +3830,9 @@ impl Render for Reader {
 
         let body: AnyElement = match self.mode {
             Mode::Paged => {
-                let first = if len == 0 { None } else { self.cache.update(cx, |c, _| c.get(&self.key(self.page))) };
+                let first = if len == 0 { None } else { self.peek_page(&self.key(self.page), cx) };
                 let second = if first.is_some() && self.showing_pair(cx) {
-                    self.cache.update(cx, |c, _| c.get(&self.key(self.page + 1)))
+                    self.peek_page(&self.key(self.page + 1), cx)
                 } else {
                     None
                 };
@@ -3393,7 +3922,12 @@ impl Render for Reader {
                 div()
                     .id("strip")
                     .size_full()
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_chrome(cx)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.should_suppress_click() {
+                            return;
+                        }
+                        this.toggle_chrome(cx)
+                    }))
                     .child(list(self.strip.clone(), move |ix, _window, cx| this.update(cx, |this, cx| this.strip_item(ix, cx))).size_full())
                     .into_any_element()
             }
@@ -3415,8 +3949,79 @@ impl Render for Reader {
         let wheel = canvas(|_, _, _| (), move |bounds, _, window, _| {
             let e = entity.clone();
             window.on_mouse_event(move |ev: &ScrollEvent, phase, _, cx| {
-                if phase == DispatchPhase::Capture && bounds.contains(&ev.position) && e.read_with(cx, |r, _| r.menu != Some(Menu::Chapters)).unwrap_or(false) {
+                if phase == DispatchPhase::Capture
+                    && bounds.contains(&ev.position)
+                    && e.read_with(cx, |r, _| {
+                        r.menu != Some(Menu::Chapters)
+                            && r.layout_bounds.get().is_none_or(|b| !b.contains(&ev.position))
+                            && r.ocr_bounds.get().is_none_or(|b| !b.contains(&ev.position))
+                    })
+                    .unwrap_or(false)
+                {
                     let _ = e.update(cx, |r, cx| r.on_wheel(ev, cx));
+                }
+            });
+            let e = entity.clone();
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture
+                    && ev.button == MouseButton::Left
+                    && ev.click_count == 1
+                    && bounds.contains(&ev.position)
+                {
+                    let _ = e.update(cx, |r, cx| {
+                        let (cw, ch) = r.current_page_bounds(cx);
+                        let (vw, vh) = (f32::from(r.viewport.width), f32::from(r.viewport.height));
+                        let overflows = cw > vw + 1. || (r.mode == Mode::Paged && ch > vh + 1.);
+                        let can_pan = !r.scrubbing
+                            && !r.chrome_hover
+                            && r.menu.is_none()
+                            && !r.ocr_open
+                            && overflows
+                            && !r.point_in_chrome(ev.position);
+                        if can_pan {
+                            r.drag_pan = Some((ev.position, r.pan, false));
+                        }
+                    });
+                }
+            });
+            let e = entity.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    let _ = e.update(cx, |r, cx| {
+                        let Some((start_pos, start_pan, moved)) = r.drag_pan else { return };
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            r.drag_pan = None;
+                            return;
+                        }
+                        let dx = f32::from(ev.position.x - start_pos.x);
+                        let dy = f32::from(ev.position.y - start_pos.y);
+                        let past = moved || dx.hypot(dy) > 5.0;
+                        if past {
+                            let (cw, ch) = r.current_page_bounds(cx);
+                            let (vw, vh) = (f32::from(r.viewport.width), f32::from(r.viewport.height));
+                            r.pan.x = clamp_pan(start_pan.x + dx, cw, vw);
+                            if r.mode == Mode::Paged {
+                                r.pan.y = clamp_pan(start_pan.y + dy, ch, vh);
+                                r.drag_pan = Some((start_pos, start_pan, true));
+                            } else {
+                                r.auto_scrolling = false;
+                                r.strip.scroll_by(px(-dy));
+                                r.drag_pan = Some((point(start_pos.x, ev.position.y), start_pan, true));
+                            }
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
+                    let _ = entity.update(cx, |r, _| {
+                        if let Some((_, _, moved)) = r.drag_pan.take()
+                            && moved
+                        {
+                            r.suppress_click_at = (!r.point_in_chrome(ev.position)).then(Instant::now);
+                        }
+                    });
                 }
             });
         })
@@ -3459,8 +4064,9 @@ impl Render for Reader {
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                 crate::note_activity();
-                if ev.click_count == 2 {
-                    this.suppress_click = true;
+                if ev.click_count == 2 && !this.chrome_hover && !this.point_in_chrome(ev.position) && this.menu.is_none() {
+                    this.drag_pan = None;
+                    this.suppress_click_at = Some(Instant::now());
                     this.toggle_double_tap_zoom(ev.position, cx);
                     cx.stop_propagation();
                 }
@@ -3468,8 +4074,8 @@ impl Render for Reader {
             // The app's zoom shortcuts stop here while reading, so only the page changes size
             .on_action(cx.listener(|this, _: &crate::ZoomIn, _, cx| this.set_zoom(this.zoom + ZOOM_STEP, cx)))
             .on_action(cx.listener(|this, _: &crate::ZoomOut, _, cx| this.set_zoom(this.zoom - ZOOM_STEP, cx)))
-            .on_action(cx.listener(|this, _: &crate::ZoomReset, _, cx| this.set_zoom(1., cx)))
-            .on_pinch(cx.listener(|this, ev: &gpui::PinchEvent, _, cx| this.set_zoom(this.zoom * (1. + ev.delta), cx)))
+            .on_action(cx.listener(|this, _: &crate::ZoomReset, _, cx| this.reset_zoom(cx)))
+            .on_pinch(cx.listener(|this, ev: &gpui::PinchEvent, _, cx| this.set_zoom_at(this.zoom * (1. + ev.delta), Some(ev.position), cx)))
             .size_full()
             .relative()
             .bg(rgb(reader_bg))
@@ -3517,8 +4123,7 @@ impl Render for Reader {
                         .w(relative(z.w))
                         .h(relative(z.h))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.suppress_click {
-                                this.suppress_click = false;
+                            if this.should_suppress_click() {
                                 return;
                             }
                             match (this.mode, action) {
@@ -3616,6 +4221,7 @@ impl Render for Reader {
                 let pct = (frac * 100.).round() as usize;
                 let time_fmt = self.store.read(cx).prefs().time_format.clone();
                 let clock = crate::manga::format_clock(now_ms(), if time_fmt.is_empty() { "24h" } else { &time_fmt });
+                self.last_clock = clock.clone();
                 let panel_note = if self.panel_mode {
                     self.panel_boxes
                         .get(&self.page)
@@ -3671,8 +4277,11 @@ impl Render for Reader {
         };
         let (has_prev, has_next) = (self.adjacent(self.chapter, false, cx).is_some(), self.adjacent(self.chapter, true, cx).is_some());
         let hover = |this: &mut Self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>| {
+            this.chrome_hover = *hovered;
             if *hovered {
-                this.extend_chrome(cx)
+                this.extend_chrome(cx);
+            } else {
+                this.auto_scroll_at = Instant::now();
             }
         };
         let button = |id: &'static str, on: bool| choice(id, on).h(crate::u(36.)).px(crate::u(12.));
@@ -3719,8 +4328,10 @@ impl Render for Reader {
                         .relative()
                         .child({
                             let bar_right = self.bar_right.clone();
+                            let bar_bounds = self.bar_bounds.clone();
                             canvas(
                                 move |b, window, _| {
+                                    bar_bounds.set(Some(b));
                                     let right = f32::from(b.origin.x + b.size.width);
                                     if bar_right.replace(right) != right {
                                         window.on_next_frame(|window, _| window.refresh());
@@ -3794,16 +4405,17 @@ impl Render for Reader {
                             )
                         })
                         .when(!self.store.read(cx).prefs().reader_hidden_buttons.iter().any(|b| b == "zoom"), |d| {
+                            let (zoom_locked, min_z, max_z) = self.zoom_bounds(cx);
                             d.child(divider())
-                                .child(button("zoom-out", false).child("−").when(self.zoom <= ZOOM_MIN, |d| d.opacity(0.3)).on_click(cx.listener(|this, _, _, cx| {
+                                .child(button("zoom-out", false).child("−").when(zoom_locked || self.zoom <= min_z, |d| d.opacity(0.3)).on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.set_zoom(this.zoom - ZOOM_STEP, cx)
                                 })))
-                                .child(button("zoom-reset", false).min_w(crate::u(56.)).justify_center().child(format!("{:.0}%", self.zoom * 100.)).on_click(cx.listener(|this, _, _, cx| {
+                                .child(button("zoom-reset", false).min_w(crate::u(56.)).justify_center().when(zoom_locked, |d| d.opacity(0.3)).child(format!("{:.0}%", self.zoom * 100.)).on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.set_zoom(1., cx)
+                                    this.reset_zoom(cx)
                                 })))
-                                .child(button("zoom-in", false).child("+").when(self.zoom >= ZOOM_MAX, |d| d.opacity(0.3)).on_click(cx.listener(|this, _, _, cx| {
+                                .child(button("zoom-in", false).child("+").when(zoom_locked || self.zoom >= max_z, |d| d.opacity(0.3)).on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.set_zoom(this.zoom + ZOOM_STEP, cx)
                                 })))
@@ -3838,6 +4450,7 @@ impl Render for Reader {
                             cx.stop_propagation();
                             if this.ocr_open {
                                 this.ocr_open = false;
+                                this.ocr_bounds.set(None);
                                 cx.notify();
                             } else {
                                 this.run_ocr(cx);
@@ -3856,10 +4469,23 @@ impl Render for Reader {
                     Some(v) => format!("AnkiConnect v{v} online"),
                     None => "Yomitan / AnkiConnect offline".into(),
                 };
+                let ocr_bounds = self.ocr_bounds.clone();
                 r.child(
                     div()
                         .id("ocr-panel")
                         .occlude()
+                        .child(
+                            canvas(
+                                move |b, _, _| {
+                                    ocr_bounds.set(Some(b));
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
                         .absolute()
                         .top(crate::u(20.))
                         .left(crate::u(20.))
@@ -3883,6 +4509,7 @@ impl Render for Reader {
                                 .child(div().id("ocr-close").cursor_pointer().text_color(rgb(theme::muted())).hover(|s| s.text_color(rgb(theme::text()))).child("×").on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.ocr_open = false;
+                                    this.ocr_bounds.set(None);
                                     cx.notify();
                                 }))),
                         )
@@ -3925,6 +4552,92 @@ impl Render for Reader {
 
 fn effective_mark_read_pct(raw: u32) -> usize {
     if raw == 0 { 100 } else { raw.clamp(1, 100) as usize }
+}
+
+fn page_key_flags(mode: Mode, effective_dbl: bool, split_wide: bool, rotate_wide: bool, rtl: bool, split_second: bool) -> &'static str {
+    if mode == Mode::Paged && !effective_dbl && split_wide {
+        match (split_second, rtl) {
+            (false, false) => ":al",
+            (false, true) => ":ar",
+            (true, false) => ":bl",
+            (true, true) => ":br",
+        }
+    } else if mode == Mode::Vertical && split_wide {
+        if rtl { ":vswr" } else { ":vswl" }
+    } else if rotate_wide && !effective_dbl && !split_wide {
+        ":rot"
+    } else {
+        ""
+    }
+}
+
+fn zoom_start_pan_y(pref: &str, zoom: f32) -> f32 {
+    match pref {
+        "center" => 0.,
+        "" | "fit" if zoom <= 1.001 => 0.,
+        _ => 1e9,
+    }
+}
+
+fn cursor_anchor_pan(pan: Point<f32>, ratio: f32, anchor: Option<(f32, f32)>, (vw, vh): (f32, f32), vertical: bool) -> Point<f32> {
+    let (cx_off, cy_off) = match anchor {
+        Some((ax, ay)) => (ax - vw * 0.5, ay - vh * 0.5),
+        None => (0., 0.),
+    };
+    point(
+        pan.x * ratio + cx_off * (1. - ratio),
+        if vertical { pan.y } else { pan.y * ratio + cy_off * (1. - ratio) },
+    )
+}
+
+async fn load_raw_bytes(
+    page: Value,
+    source: Source,
+    incognito: bool,
+    session: u64,
+    cancel: images::CancelToken,
+    cx: &mut gpui::AsyncApp,
+) -> Result<Vec<u8>, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let cache_key = page.to_string();
+    let k = cache_key.clone();
+    let local_file = page["local"].as_str().map(PathBuf::from);
+    let local_arc = page["local_archive"].as_str().map(|p| (PathBuf::from(p), page["entry"].as_str().unwrap_or_default().to_string()));
+    let cached = cx.background_executor().spawn(async move {
+        if let Some((archive, entry)) = local_arc {
+            crate::local::read_page_bytes(&archive, &entry).ok()
+        } else {
+            match local_file {
+                Some(file) => std::fs::read(file).ok(),
+                None => if incognito { page_cache::get_incognito(&k) } else { page_cache::get(&k) },
+            }
+        }
+    }).await;
+    if let Some(bytes) = cached {
+        return Ok(bytes);
+    }
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let timer = cx.background_executor().timer(PAGE_TIMEOUT);
+    let path = within(timer, source.call(cx, "download", json!({ "page": page }))).await?;
+    let path = PathBuf::from(path.as_str().ok_or("no file from host")?);
+    if cancel.is_cancelled() {
+        let _ = std::fs::remove_file(&path);
+        return Err("cancelled".into());
+    }
+    cx.background_executor()
+        .spawn(async move {
+            let kept = if incognito { page_cache::put_incognito(&cache_key, path.clone(), session) } else { page_cache::put(&cache_key, path.clone()) };
+            let bytes = std::fs::read(&kept).map_err(|e| format!("{}: {e}", kept.display()));
+            if kept == path {
+                let _ = std::fs::remove_file(&path);
+            }
+            bytes
+        })
+        .await
 }
 
 fn pending_mark_urls(done: Vec<usize>, chapters: &[Value], marked: &HashSet<String>) -> Vec<String> {
@@ -4206,5 +4919,28 @@ mod tests {
         let v_off = super::tap_zone_rects(super::Mode::Vertical, "", false, false, false);
         assert_eq!(v_off.len(), 1);
         assert_eq!(v_off[0].action, super::TapAction::Menu);
+    }
+
+    #[test]
+    fn split_wide_keys_zoom_start_and_cursor_anchor_pan() {
+        assert_eq!(super::page_key_flags(super::Mode::Paged, false, true, false, false, false), ":al");
+        assert_eq!(super::page_key_flags(super::Mode::Paged, false, true, false, false, true), ":bl");
+        assert_eq!(super::page_key_flags(super::Mode::Paged, false, true, false, true, false), ":ar");
+        assert_eq!(super::page_key_flags(super::Mode::Paged, false, true, false, true, true), ":br");
+        assert_eq!(super::page_key_flags(super::Mode::Vertical, false, false, true, false, false), ":rot");
+        assert_eq!(super::page_key_flags(super::Mode::Paged, true, false, true, false, false), "");
+
+        assert_eq!(super::zoom_start_pan_y("", 1.0), 0.);
+        assert_eq!(super::zoom_start_pan_y("fit", 1.0), 0.);
+        assert_eq!(super::zoom_start_pan_y("", 2.0), 1e9);
+        assert_eq!(super::zoom_start_pan_y("top", 1.0), 1e9);
+        assert_eq!(super::zoom_start_pan_y("center", 2.0), 0.);
+
+        // Zooming 1 -> 2 anchored at right edge (1000, 300) in 1000x600 shifts pan.x to -500.
+        let p = super::cursor_anchor_pan(gpui::point(0., 0.), 2.0, Some((1000., 300.)), (1000., 600.), false);
+        assert!((p.x - (-500.)).abs() < 0.01 && p.y.abs() < 0.01);
+        // Vertical mode leaves pan.y untouched during zoom.
+        let pv = super::cursor_anchor_pan(gpui::point(10., 42.), 2.0, Some((1000., 0.)), (1000., 600.), true);
+        assert!((pv.y - 42.).abs() < 0.01);
     }
 }

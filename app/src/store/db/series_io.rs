@@ -266,6 +266,7 @@ pub(super) fn hash_reader(r: &Option<ReaderPrefs>) -> u64 {
             p.warm_strength.hash(&mut h);
             p.page_layout.hash(&mut h);
             p.rotate_wide.hash(&mut h);
+            p.zoom.map(f32::to_bits).hash(&mut h);
         }
     }
     h.finish()
@@ -547,13 +548,13 @@ pub(super) fn sync_reader_prefs(tx: &Transaction, series_id: i64, reader: &Optio
             tx.prepare_cached(
                 "INSERT INTO reader_prefs(
                     series_id, mode, double_page, shift_pages, page_gap, bg, scale, column_w,
-                    crop_borders, split_wide, side_padding, warm_strength, page_layout, rotate_wide
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                    crop_borders, split_wide, side_padding, warm_strength, page_layout, rotate_wide, zoom
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(series_id) DO UPDATE SET
                     mode = excluded.mode, double_page = excluded.double_page, shift_pages = excluded.shift_pages, page_gap = excluded.page_gap,
                     bg = excluded.bg, scale = excluded.scale, column_w = excluded.column_w, crop_borders = excluded.crop_borders,
                     split_wide = excluded.split_wide, side_padding = excluded.side_padding, warm_strength = excluded.warm_strength,
-                    page_layout = excluded.page_layout, rotate_wide = excluded.rotate_wide",
+                    page_layout = excluded.page_layout, rotate_wide = excluded.rotate_wide, zoom = excluded.zoom",
             )?
             .execute(params![
                 series_id,
@@ -570,6 +571,7 @@ pub(super) fn sync_reader_prefs(tx: &Transaction, series_id: i64, reader: &Optio
                 r.warm_strength.map(i64::from),
                 r.page_layout,
                 r.rotate_wide.map(i64::from),
+                r.zoom.filter(|z| z.is_finite()).map(f64::from),
             ])?;
         }
     }

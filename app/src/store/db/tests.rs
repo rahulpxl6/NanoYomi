@@ -63,7 +63,7 @@ use std::collections::BTreeMap;
             independent_chapters: false,
             history_cleared_at: 13,
             chapter_progress: [("/full/c1".to_string(), ChapterProgress { page: 4, pages: 20 })].into(),
-            reader: Some(ReaderPrefs { mode: "rtl".into(), double_page: Some(true), shift_pages: Some(false), page_gap: Some(8), bg: "black".into(), scale: "width".into(), column_w: Some(1100), crop_borders: Some(true), split_wide: Some(true), side_padding: Some(10), warm_strength: Some(40), page_layout: "auto".into(), rotate_wide: Some(true) }),
+            reader: Some(ReaderPrefs { mode: "rtl".into(), double_page: Some(true), shift_pages: Some(false), page_gap: Some(8), bg: "black".into(), scale: "width".into(), column_w: Some(1100), crop_borders: Some(true), split_wide: Some(true), side_padding: Some(10), warm_strength: Some(40), page_layout: "auto".into(), rotate_wide: Some(true), zoom: Some(1.5) }),
             chapter_count: 1,
             unread_count: 0,
             chapters_loaded: true,

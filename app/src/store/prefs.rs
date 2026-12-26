@@ -649,6 +649,7 @@ impl Store {
         );
         f(&mut self.data.prefs);
         if !was_incognito && self.data.prefs.incognito {
+            self.flush_read_event();
             crate::discord::clear();
         }
         let after = (

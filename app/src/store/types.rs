@@ -106,6 +106,8 @@ pub struct ReaderPrefs {
     /// "", "single", "double", or "auto".
     pub page_layout: String,
     pub rotate_wide: Option<bool>,
+    /// Per-series remembered reader page zoom (None inherits default 100%).
+    pub zoom: Option<f32>,
 }
 
 /// One chapter read event stored locally for the multi-chapter History log.
@@ -175,6 +177,7 @@ pub(crate) fn merge_reader_prefs_into(target: &mut Option<ReaderPrefs>, donor: &
     t.side_padding = t.side_padding.or(d.side_padding);
     t.warm_strength = t.warm_strength.or(d.warm_strength);
     t.rotate_wide = t.rotate_wide.or(d.rotate_wide);
+    t.zoom = t.zoom.or(d.zoom);
     if t.is_empty() {
         *target = None;
     }
@@ -228,6 +231,12 @@ pub fn verify_pin(pin: &str, stored: &str) -> (bool, bool) {
 impl ReaderPrefs {
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
+    }
+
+    pub fn layout_is_empty(&self) -> bool {
+        let mut without_zoom = self.clone();
+        without_zoom.zoom = None;
+        without_zoom.is_empty()
     }
 }
 

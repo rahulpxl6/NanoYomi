@@ -271,6 +271,9 @@ impl Migrate {
                         if with_categories {
                             s.categories = from.categories.clone();
                         }
+                        if let Some(z) = from.reader.as_ref().and_then(|r| r.zoom).filter(|z| z.is_finite()) {
+                            s.reader.get_or_insert_with(Default::default).zoom.get_or_insert(z);
+                        }
                         for track in &from.tracks {
                             s.tracks.retain(|t| t.tracker != track.tracker);
                             s.tracks.push(track.clone());

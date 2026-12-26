@@ -200,6 +200,7 @@ impl LruPool {
         self.push_front(idx);
     }
 
+    #[cfg(test)]
     fn get(&mut self, key: &str) -> Option<Picture> {
         let idx = *self.index.get(key)?;
         self.tick = self.tick.wrapping_add(1);
@@ -363,16 +364,15 @@ impl ImageCache {
 
     // --- Reader page pool (256 MiB) ---
 
+    #[cfg(test)]
     pub fn get(&mut self, key: &str) -> Option<Picture> {
         self.pages.get(key)
     }
 
-    #[cfg(test)]
     pub fn peek_stale(&self, key: &str, now_ms: u64, min_gap_ms: u64) -> Option<(Picture, bool)> {
         self.pages.peek_stale(key, now_ms, min_gap_ms)
     }
 
-    #[cfg(test)]
     pub fn touch(&mut self, key: &str, now_ms: u64) {
         self.pages.touch(key, now_ms);
     }
@@ -405,7 +405,10 @@ impl ImageCache {
 
     /// Returns the evicted tiles (never the new ones) for `drop_images`.
     pub fn insert(&mut self, key: String, picture: Picture) -> Vec<Arc<RenderImage>> {
-        self.pages.insert_at(key, picture, 0)
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_millis() as u64);
+        self.pages.insert_at(key, picture, now_ms)
     }
 
     #[cfg(test)]
@@ -1465,6 +1468,7 @@ pub fn fit_width_tiled(
     split_wide: bool,
     rtl: bool,
     rotate_wide: bool,
+    viewport: (f32, f32),
     tile_cap: u32,
 ) -> impl FnOnce(DynamicImage) -> PictureData + Send + 'static {
     move |mut img| {
@@ -1476,7 +1480,7 @@ pub fn fit_width_tiled(
             let left = img.crop_imm(0, 0, half.max(1), img.height());
             let right = img.crop_imm(half, 0, (img.width() - half).max(1), img.height());
             if rtl { vec![right, left] } else { vec![left, right] }
-        } else if rotate_wide && img.width() > img.height() {
+        } else if rotate_wide && should_rotate_wide((img.width(), img.height()), viewport) {
             vec![img.rotate90()]
         } else {
             vec![img]
@@ -1536,13 +1540,27 @@ pub fn detect_panels(img: &DynamicImage, rtl: bool) -> Vec<[f32; 4]> {
         return vec![[0., 0., 1., 1.]];
     }
     let step = (w.max(h) / 360).max(1);
-    let corner_samples = [
+    let mut border_samples = [
         gray.get_pixel(2, 2)[0],
         gray.get_pixel(w - 3, 2)[0],
         gray.get_pixel(2, h - 3)[0],
         gray.get_pixel(w - 3, h - 3)[0],
+        gray.get_pixel(w / 2, 2)[0],
+        gray.get_pixel(w / 2, h - 3)[0],
+        gray.get_pixel(2, h / 2)[0],
+        gray.get_pixel(w - 3, h / 2)[0],
     ];
-    let bg_luma = corner_samples.iter().map(|&v| u16::from(v)).sum::<u16>() / 4;
+    // Cluster dark vs light border samples so 2 white + 2 black corners never average to mid-gray (127).
+    let light_vals: Vec<u16> = border_samples.iter().copied().filter(|&v| v >= 192).map(u16::from).collect();
+    let dark_vals: Vec<u16> = border_samples.iter().copied().filter(|&v| v <= 64).map(u16::from).collect();
+    let bg_luma = if light_vals.len() >= dark_vals.len() && !light_vals.is_empty() {
+        light_vals.iter().sum::<u16>() / light_vals.len() as u16
+    } else if !dark_vals.is_empty() {
+        dark_vals.iter().sum::<u16>() / dark_vals.len() as u16
+    } else {
+        border_samples.sort_unstable();
+        u16::from(border_samples[border_samples.len() / 2])
+    };
     let is_gutter = |x: u32, y: u32| -> bool {
         (i16::from(gray.get_pixel(x, y)[0]) - bg_luma as i16).abs() <= 18
     };
@@ -1721,7 +1739,7 @@ mod tests {
 
     #[test]
     fn long_and_wide_images_are_tiled_in_2d_and_preserve_odd_widths() {
-        let strip = fit_width_tiled(720, Filter::None, false, false, false, false, false, MAX_TILE_DIM)(red(800, 10_000));
+        let strip = fit_width_tiled(720, Filter::None, false, false, false, false, false, (1280., 800.), MAX_TILE_DIM)(red(800, 10_000));
         assert_eq!(strip.width, 720);
         assert_eq!(strip.height, 9000);
         assert_eq!(strip.bands.len(), 1);
@@ -1735,15 +1753,21 @@ mod tests {
         assert_eq!(picture_size(&p), (900, 700));
 
         // Odd-width vertical split_wide yields halves 100 and 101 -> picture_size reports true max width 101!
-        let odd_split = fit_width_tiled(500, Filter::None, false, false, true, false, false, MAX_TILE_DIM)(red(201, 100));
+        let odd_split = fit_width_tiled(500, Filter::None, false, false, true, false, false, (1280., 800.), MAX_TILE_DIM)(red(201, 100));
         assert_eq!(odd_split.bands.len(), 2);
         assert_eq!((odd_split.bands[0].width, odd_split.bands[1].width), (100, 101));
         assert_eq!((odd_split.width, odd_split.height), (101, 200));
 
         // split_tall caps row height to 1536.
-        let split = fit_width_tiled(100, Filter::None, false, true, false, false, false, MAX_TILE_DIM)(red(100, 4001));
+        let split = fit_width_tiled(100, Filter::None, false, true, false, false, false, (1280., 800.), MAX_TILE_DIM)(red(100, 4001));
         let heights: Vec<u32> = split.bands[0].tiles.iter().map(|t| t.size(0).height.0 as u32).collect();
         assert_eq!(heights, [1536, 1536, 929]);
+
+        // Vertical rotate_wide respects viewport orientation.
+        let rot_land = fit_width_tiled(400, Filter::None, false, false, false, false, true, (1600., 900.), MAX_TILE_DIM)(red(800, 400));
+        assert!(rot_land.width > rot_land.height, "landscape viewport keeps wide spread unrotated");
+        let rot_port = fit_width_tiled(400, Filter::None, false, false, false, false, true, (600., 1200.), MAX_TILE_DIM)(red(800, 400));
+        assert!(rot_port.height > rot_port.width, "portrait viewport rotates wide spread");
     }
 
     #[test]
@@ -1820,11 +1844,11 @@ mod tests {
                 split_src.put_pixel(x + 100, y, image::Rgba([0, 0, 255, 255]));
             }
         }
-        let ltr = fit_width_tiled(100, Filter::None, false, false, true, false, false, MAX_TILE_DIM)(DynamicImage::ImageRgba8(split_src.clone()));
+        let ltr = fit_width_tiled(100, Filter::None, false, false, true, false, false, (1280., 800.), MAX_TILE_DIM)(DynamicImage::ImageRgba8(split_src.clone()));
         assert_eq!(ltr.bands.len(), 2);
         assert_eq!(ltr.bands[0].tiles[0].as_bytes(0).unwrap()[2], 255); // R in BGRA
         assert_eq!(ltr.bands[1].tiles[0].as_bytes(0).unwrap()[0], 255); // B in BGRA
-        let rtl = fit_width_tiled(100, Filter::None, false, false, true, true, false, MAX_TILE_DIM)(DynamicImage::ImageRgba8(split_src));
+        let rtl = fit_width_tiled(100, Filter::None, false, false, true, true, false, (1280., 800.), MAX_TILE_DIM)(DynamicImage::ImageRgba8(split_src));
         assert_eq!(rtl.bands[0].tiles[0].as_bytes(0).unwrap()[0], 255); // B first in RTL
         assert_eq!(rtl.bands[1].tiles[0].as_bytes(0).unwrap()[2], 255);
     }
@@ -1977,5 +2001,22 @@ mod tests {
         let rtl = detect_panels(&DynamicImage::ImageRgba8(img), true);
         assert_eq!(rtl.len(), 3);
         assert!(rtl[0][0] > rtl[1][0]);
+
+        // 2 white + 2 black corners must not average to mid-gray (127) and hide panels.
+        let mut mixed = image::RgbaImage::from_pixel(300, 300, image::Rgba([255, 255, 255, 255]));
+        for y in 0..8 {
+            for x in 0..8 {
+                mixed.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+                mixed.put_pixel(299 - x, 299 - y, image::Rgba([0, 0, 0, 255]));
+            }
+        }
+        for y in 30..130 {
+            for x in 30..270 { mixed.put_pixel(x, y, image::Rgba([127, 127, 127, 255])); }
+        }
+        for y in 170..270 {
+            for x in 30..270 { mixed.put_pixel(x, y, image::Rgba([127, 127, 127, 255])); }
+        }
+        let mixed_panels = detect_panels(&DynamicImage::ImageRgba8(mixed), false);
+        assert_eq!(mixed_panels.len(), 2);
     }
 }

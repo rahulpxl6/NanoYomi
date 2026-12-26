@@ -557,7 +557,7 @@ impl Db {
         for row in conn
             .prepare(
                 "SELECT series_id, mode, double_page, shift_pages, page_gap, bg, scale, column_w,
-                        crop_borders, split_wide, side_padding, warm_strength, page_layout, rotate_wide
+                        crop_borders, split_wide, side_padding, warm_strength, page_layout, rotate_wide, zoom
                  FROM reader_prefs",
             )?
             .query_map([], |r| {
@@ -577,6 +577,7 @@ impl Db {
                         warm_strength: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u32),
                         page_layout: r.get(12)?,
                         rotate_wide: r.get::<_, Option<i64>>(13)?.map(|v| v != 0),
+                        zoom: r.get::<_, Option<f64>>(14)?.map(|v| v as f32).filter(|v| v.is_finite()),
                     },
                 ))
             })?
