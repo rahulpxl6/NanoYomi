@@ -2174,9 +2174,10 @@ impl MangaView {
 
     fn open_cover(&mut self, thumb: Arc<gpui::RenderImage>, cx: &mut Context<Self>) {
         let url = self.manga["thumbnailUrl"].as_str().map(str::to_string);
+        let source = self.source.installed.then(|| self.source.clone());
         cx.spawn(async move |this, cx| {
             let picture = match url {
-                Some(url) => crate::covers::load_full(cx, &url).await,
+                Some(url) => crate::covers::load_full(source.as_ref(), cx, &url).await,
                 None => None,
             };
             let _ = this.update(cx, |this, cx| {

@@ -5,7 +5,6 @@ use gpui::RenderImage;
 use image::DynamicImage;
 use image::imageops::FilterType;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 /// GPUI also keeps a GPU copy of what's on screen, so the peak is under twice this.
@@ -35,6 +34,7 @@ struct Entry {
     picture: Picture,
     bytes: usize,
     last_used: u64,
+    last_touch_ms: u64,
 }
 
 impl ImageCache {
@@ -51,12 +51,31 @@ impl ImageCache {
     }
 
     pub fn get(&mut self, key: &str) -> Option<Picture> {
+        let entry = self.entries.get_mut(key)?;
         self.tick += 1;
-        let tick = self.tick;
-        self.entries.get_mut(key).map(|e| {
-            e.last_used = tick;
-            e.picture.clone()
-        })
+        entry.last_used = self.tick;
+        Some(entry.picture.clone())
+    }
+
+    /// Immutable lookup reporting whether `touch` should run (coalesced by `min_gap_ms`).
+    pub fn peek_stale(&self, key: &str, now_ms: u64, min_gap_ms: u64) -> Option<(Picture, bool)> {
+        let entry = self.entries.get(key)?;
+        let stale = entry.last_touch_ms == 0 || now_ms.saturating_sub(entry.last_touch_ms) >= min_gap_ms;
+        Some((entry.picture.clone(), stale))
+    }
+
+    /// Marks an existing entry as recently used without allocating or bumping `tick` on misses.
+    pub fn touch(&mut self, key: &str, now_ms: u64) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.tick += 1;
+            entry.last_used = self.tick;
+            entry.last_touch_ms = now_ms;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn tick(&self) -> u64 {
+        self.tick
     }
 
     pub fn peek(&self, key: &str) -> Option<Picture> {
@@ -81,11 +100,16 @@ impl ImageCache {
 
     /// Returns the evicted tiles (never the new ones) for `cx.drop_image`.
     pub fn insert(&mut self, key: String, picture: Picture) -> Vec<Arc<RenderImage>> {
+        self.insert_at(key, picture, 0)
+    }
+
+    /// Inserts an entry stamped with `now_ms` so immediate repaints skip redundant `touch()` writes.
+    pub fn insert_at(&mut self, key: String, picture: Picture, now_ms: u64) -> Vec<Arc<RenderImage>> {
         let mut evicted: Vec<Arc<RenderImage>> = self.remove(&key).into_iter().flat_map(|p| p.to_vec()).collect();
         self.tick += 1;
         let bytes = picture.iter().map(|t| t.as_bytes(0).map_or(0, <[u8]>::len)).sum();
         self.used += bytes;
-        self.entries.insert(key.clone(), Entry { picture, bytes, last_used: self.tick });
+        self.entries.insert(key.clone(), Entry { picture, bytes, last_used: self.tick, last_touch_ms: now_ms });
         while self.used > self.budget && self.entries.len() > 1 {
             // Linear scan for the oldest. Fine at a few hundred entries.
             let oldest = self
@@ -128,16 +152,6 @@ static DECODE_SLOTS: async_lock::Semaphore = async_lock::Semaphore::new(2);
 /// Small cover thumbnails decode fast and must not wait behind full-size reader pages.
 static COVER_DECODE_SLOTS: async_lock::Semaphore = async_lock::Semaphore::new(4);
 
-/// Reads and deletes a cover file the host downloaded, then decodes it off the main thread.
-pub async fn decode_cover_file(
-    path: PathBuf,
-    decode: impl FnOnce(DynamicImage) -> Vec<DynamicImage>,
-) -> Result<Picture, String> {
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()));
-    let _ = std::fs::remove_file(&path);
-    decode_cover_bytes(bytes?, decode).await
-}
-
 pub async fn decode_bytes(
     bytes: Vec<u8>,
     decode: impl FnOnce(DynamicImage) -> Vec<DynamicImage>,
@@ -156,6 +170,21 @@ pub async fn decode_cover_bytes(
     let image = open(&bytes)?;
     drop(bytes);
     Ok(Arc::new(decode(image).into_iter().map(to_render).collect()))
+}
+
+pub(crate) async fn decode_cover_bytes_with<R>(
+    bytes: Vec<u8>,
+    decode: impl FnOnce(DynamicImage) -> Result<(Vec<DynamicImage>, R), String>,
+) -> Result<(Picture, R), String> {
+    let _slot = COVER_DECODE_SLOTS.acquire().await;
+    let image = open(&bytes)?;
+    drop(bytes);
+    let (frames, extra) = decode(image)?;
+    Ok((Arc::new(frames.into_iter().map(to_render).collect()), extra))
+}
+
+pub(crate) fn open_image(bytes: &[u8]) -> Result<DynamicImage, String> {
+    open(bytes)
 }
 
 /// The image crate has no AVIF decoder, so those go through rav1d.
@@ -184,6 +213,9 @@ fn avif(bytes: &[u8]) -> Result<DynamicImage, String> {
 
 pub fn fill(w: u32, h: u32) -> impl FnOnce(DynamicImage) -> Vec<DynamicImage> {
     move |img| {
+        if w == 0 || h == 0 || img.width() == 0 || img.height() == 0 {
+            return vec![img];
+        }
         let scale = (w as f64 / img.width() as f64).max(h as f64 / img.height() as f64);
         let (sw, sh) = ((img.width() as f64 * scale).ceil() as u32, (img.height() as f64 * scale).ceil() as u32);
         let scaled = if scale < 1.0 { img.thumbnail_exact(sw.max(w), sh.max(h)) } else { img.resize_exact(sw, sh, FilterType::Triangle) };
@@ -650,6 +682,27 @@ mod tests {
         let dropped = cache.clear();
         assert_eq!(dropped.len(), 2);
         assert!(cache.get_icon("icon:src1").is_none());
+    }
+
+    #[test]
+    fn misses_and_fresh_peeks_do_not_mutate_tick() {
+        let mut c = ImageCache::new(1 << 20);
+        assert!(c.get("missing").is_none());
+        assert_eq!(c.tick(), 0, "miss must not bump tick");
+        c.insert_at("a".into(), solid(4, 4), 1000);
+        let t0 = c.tick();
+        let (_, stale_now) = c.peek_stale("a", 1500, 2000).unwrap();
+        assert!(!stale_now);
+        assert_eq!(c.tick(), t0);
+        let (_, stale_later) = c.peek_stale("a", 3000, 2000).unwrap();
+        assert!(stale_later);
+        assert_eq!(c.tick(), t0);
+        c.touch("missing", 3000);
+        assert_eq!(c.tick(), t0);
+        c.touch("a", 3000);
+        assert_eq!(c.tick(), t0 + 1);
+        let (_, stale_after) = c.peek_stale("a", 3500, 2000).unwrap();
+        assert!(!stale_after);
     }
 
     #[test]

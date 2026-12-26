@@ -1,6 +1,6 @@
 //! Atomic file write and Windows antivirus sharing-violation retry helpers.
 
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::time::Duration;
 
@@ -57,6 +57,17 @@ pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
     }
 }
 
+/// Reads at most `limit` bytes from `path`, returning an error instead of truncating if it exceeds `limit`.
+pub fn read_file_capped(path: &Path, limit: u64, label: &str) -> Result<Vec<u8>, String> {
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    f.take(limit.saturating_add(1)).read_to_end(&mut buf).map_err(|e| format!("read {label}: {e}"))?;
+    if buf.len() as u64 > limit {
+        return Err(format!("{label} exceeds {} MB limit", limit / (1024 * 1024)));
+    }
+    Ok(buf)
+}
+
 fn temp_sibling(path: &Path) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -85,6 +96,18 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_file_capped_enforces_limit_without_truncating() {
+        let dir = std::env::temp_dir().join(format!("kuroyomi-fs-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.bin");
+        std::fs::write(&file, b"12345").unwrap();
+        assert_eq!(read_file_capped(&file, 5, "sample").unwrap(), b"12345");
+        assert!(read_file_capped(&file, 4, "sample").unwrap_err().contains("exceeds"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

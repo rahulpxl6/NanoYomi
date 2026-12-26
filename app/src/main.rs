@@ -87,9 +87,20 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// UI zoom. Every UI size goes through `u`. Reader pages use real pixels and don't zoom.
 static ZOOM: AtomicU32 = AtomicU32::new(1f32.to_bits());
+/// Window display DPI scale factor, updated when rendering so background cover decoding scales sharply.
+static SCALE_FACTOR: AtomicU32 = AtomicU32::new(1f32.to_bits());
 
 pub fn zoom() -> f32 {
     f32::from_bits(ZOOM.load(Ordering::Relaxed))
+}
+
+pub fn scale_factor() -> f32 {
+    f32::from_bits(SCALE_FACTOR.load(Ordering::Relaxed))
+}
+
+fn set_scale_factor(s: f32) {
+    let s = if s.is_finite() { s.clamp(1.0, 4.0) } else { 1.0 };
+    SCALE_FACTOR.store(s.to_bits(), Ordering::Relaxed);
 }
 
 fn set_zoom(z: f32) {
@@ -1969,6 +1980,7 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        set_scale_factor(window.scale_factor());
         app_icon::drain_dropped_images(window, cx);
         let page = self.page(window, cx);
         titlebar::wrap(page, window)
@@ -2656,8 +2668,9 @@ fn main() {
     if Store::too_new(&data_dir.join("library.json")) {
         return ask_to_update();
     }
-    covers::set_cache_dir(data_dir.join("covers"));
     cache_db::open(&data_dir.join("cache.db"));
+    covers::set_cache_dir(data_dir.join("covers"));
+    covers::spawn_legacy_compaction();
     page_cache::set_dir(data_dir.join("pages"));
     downloads::set_dir(data_dir.join("downloads"));
     // Kagane serves JPEG XL, which `image` only decodes through this hook.

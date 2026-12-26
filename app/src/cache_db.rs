@@ -14,6 +14,15 @@ const VERSION: i64 = 1;
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS pages (id INTEGER PRIMARY KEY, size INTEGER NOT NULL, used INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS pages_used ON pages(used);
+CREATE TABLE IF NOT EXISTS covers (
+    id INTEGER NOT NULL,
+    kind INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    used INTEGER NOT NULL,
+    PRIMARY KEY (id, kind)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS covers_used ON covers(used);
+CREATE INDEX IF NOT EXISTS covers_kind_used ON covers(kind, used);
 CREATE TABLE IF NOT EXISTS repo_exts (
     repo TEXT NOT NULL, pos INTEGER NOT NULL, pkg TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL, langs TEXT NOT NULL, nsfw INTEGER NOT NULL,
     mixed INTEGER NOT NULL, source_ids TEXT NOT NULL, sites TEXT NOT NULL, site TEXT, icon_url TEXT NOT NULL, jar_url TEXT NOT NULL, key TEXT NOT NULL,
