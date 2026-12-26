@@ -525,6 +525,6 @@ impl Render for Tracking {
                         "Chapters you read here update your list there. Tracking syncs with your phone through SyncYomi.",
                     )),
             )
-            .child(crate::scrollbar(self.scroll.clone()))
+            .child(crate::scrollbar("tracking-scroll", self.scroll.clone()))
     }
 }

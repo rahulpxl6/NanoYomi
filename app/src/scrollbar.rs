@@ -1,9 +1,9 @@
 //! The thin draggable bar down the right of anything that scrolls.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 
 use gpui::{
-    Bounds, Corners, DispatchPhase, HitboxBehavior, Hsla, IntoElement, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Bounds, Corners, DispatchPhase, EntityId, HitboxBehavior, Hsla, IntoElement, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, ScrollHandle, Styled, UniformListScrollHandle, canvas, fill, point, px, rgb, size,
 };
 
@@ -70,38 +70,81 @@ impl Scrolls for ListState {
     }
 }
 
-thread_local! {
-    /// The view whose thumb is being dragged, and where on the thumb the pointer holds it
-    static DRAG: Cell<Option<(Bounds<Pixels>, Pixels)>> = const { Cell::new(None) };
+type DragKey = (EntityId, &'static str);
+
+struct ActiveDrag {
+    key: DragKey,
+    grab: Pixels,
+    release: Box<dyn FnOnce()>,
 }
 
-/// The thumb's length and how far down its track it sits
+thread_local! {
+    /// The active scrollbar drag `(view_entity, id)`, pointer offset on its thumb, and release hook
+    /// so unmounting a view or switching drags always calls `held(false)`.
+    static DRAG: RefCell<Option<ActiveDrag>> = const { RefCell::new(None) };
+}
+
+fn drag_key() -> Option<DragKey> {
+    DRAG.with_borrow(|d| d.as_ref().map(|a| a.key))
+}
+
+fn drag_grab(key: DragKey) -> Option<Pixels> {
+    DRAG.with_borrow(|d| d.as_ref().filter(|a| a.key == key).map(|a| a.grab))
+}
+
+fn clear_drag() {
+    let prev = DRAG.with_borrow_mut(Option::take);
+    if let Some(a) = prev {
+        (a.release)();
+    }
+}
+
+fn set_drag(next: ActiveDrag) {
+    let prev = DRAG.with_borrow_mut(|slot| slot.replace(next));
+    if let Some(a) = prev {
+        (a.release)();
+    }
+}
+
+/// The thumb's length and how far down its track it sits, clamped non-negative for tiny or empty views.
 fn thumb(track: Pixels, view: Pixels, max: Pixels, at: Pixels, least: Pixels) -> (Pixels, Pixels) {
+    let track = track.max(px(0.));
+    let view = view.max(px(0.));
+    let least = least.max(px(0.));
+    if track <= px(0.) || max <= px(0.) {
+        return (px(0.), px(0.));
+    }
     let len = (track * (view / (view + max))).max(least).min(track);
     (len, (track - len) * (at / max).clamp(0., 1.))
 }
 
 /// Goes after the thing it scrolls, and shows only when there is more to see
-pub(crate) fn scrollbar(scroll: impl Scrolls) -> impl IntoElement {
-    tinted(scroll, theme::faint())
+pub(crate) fn scrollbar(id: &'static str, scroll: impl Scrolls) -> impl IntoElement {
+    tinted(id, scroll, theme::faint())
 }
 
-pub(crate) fn tinted(scroll: impl Scrolls, color: u32) -> impl IntoElement {
+pub(crate) fn tinted(id: &'static str, scroll: impl Scrolls, color: u32) -> impl IntoElement {
     canvas(
         move |_, window, _| {
+            let drag_id = (window.current_view(), id);
             let (view, max) = (scroll.view(), scroll.max());
-            (max > px(0.)).then(|| {
-                let strip = Bounds::new(point(view.right() - u(12.), view.top()), size(u(12.), view.size.height));
-                (window.insert_hitbox(strip, HitboxBehavior::BlockMouseExceptScroll), view, max, scroll)
-            })
+            let inset = u(4.);
+            let track = (view.size.height - inset * 2.).max(px(0.));
+            if max <= px(0.) || track <= px(0.) {
+                if drag_key() == Some(drag_id) {
+                    clear_drag();
+                }
+                return None;
+            }
+            let strip = Bounds::new(point(view.right() - u(12.), view.top()), size(u(12.), view.size.height.max(px(0.))));
+            Some((window.insert_hitbox(strip, HitboxBehavior::BlockMouseExceptScroll), view, max, track, drag_id, scroll))
         },
         move |_, shown, window, _| {
-            let Some((hit, view, max, scroll)) = shown else { return };
+            let Some((hit, view, max, track, drag_id, scroll)) = shown else { return };
             let inset = u(4.);
-            let track = view.size.height - inset * 2.;
             let (len, down) = thumb(track, view.size.height, max, scroll.at(), u(32.));
             let top = view.top() + inset + down;
-            let hot = DRAG.get().is_some_and(|(v, _)| v == view) || hit.is_hovered(window);
+            let hot = drag_key() == Some(drag_id) || hit.is_hovered(window);
             let width = u(if hot { 8. } else { 5. });
             let colour: Hsla = rgb(color).into();
             let mut bar = fill(Bounds::new(point(view.right() - width - u(2.), top), size(width, len)), colour.opacity(if hot { 0.8 } else { 0.45 }));
@@ -119,7 +162,8 @@ pub(crate) fn tinted(scroll: impl Scrolls, color: u32) -> impl IntoElement {
                     if phase == DispatchPhase::Bubble && e.button == MouseButton::Left && hit.is_hovered(window) {
                         // A click beside the thumb jumps its middle there
                         let grab = if e.position.y >= top && e.position.y <= top + len { e.position.y - top } else { len / 2. };
-                        DRAG.set(Some((view, grab)));
+                        let rel = scroll.clone();
+                        set_drag(ActiveDrag { key: drag_id, grab, release: Box::new(move || rel.held(false)) });
                         scroll.held(true);
                         follow(e.position.y, grab);
                         cx.stop_propagation();
@@ -127,33 +171,26 @@ pub(crate) fn tinted(scroll: impl Scrolls, color: u32) -> impl IntoElement {
                     }
                 }
             });
-            window.on_mouse_event({
-                let scroll = scroll.clone();
-                move |e: &MouseMoveEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture {
-                        return;
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                if let Some(grab) = drag_grab(drag_id) {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        follow(e.position.y, grab);
+                        cx.stop_propagation();
+                    } else {
+                        clear_drag();
                     }
-                    match DRAG.get() {
-                        Some((v, grab)) if v == view => {
-                            if e.pressed_button == Some(MouseButton::Left) {
-                                follow(e.position.y, grab);
-                                cx.stop_propagation();
-                            } else {
-                                DRAG.set(None);
-                                scroll.held(false);
-                            }
-                            window.refresh();
-                        }
-                        // Repaint as the pointer comes and goes, to widen the thumb
-                        _ if hit.is_hovered(window) != hot => window.refresh(),
-                        _ => {}
-                    }
+                    window.refresh();
+                } else if hit.is_hovered(window) != hot {
+                    // Repaint as the pointer comes and goes, to widen the thumb
+                    window.refresh();
                 }
             });
             window.on_mouse_event(move |e: &MouseUpEvent, phase, window, _| {
-                if phase == DispatchPhase::Capture && e.button == MouseButton::Left && DRAG.get().is_some_and(|(v, _)| v == view) {
-                    DRAG.set(None);
-                    scroll.held(false);
+                if phase == DispatchPhase::Capture && e.button == MouseButton::Left && drag_key().is_some() {
+                    clear_drag();
                     window.refresh();
                 }
             });
@@ -177,5 +214,13 @@ mod tests {
         assert_eq!(len + down, track);
         // A view shorter than the smallest thumb fills the track and no more
         assert_eq!(thumb(px(20.), px(28.), max, max, px(32.)), (px(20.), px(0.)));
+    }
+
+    #[test]
+    fn thumb_clamps_negative_and_zero_dimensions() {
+        assert_eq!(thumb(px(-10.), px(100.), px(500.), px(0.), px(32.)), (px(0.), px(0.)));
+        assert_eq!(thumb(px(0.), px(-20.), px(500.), px(10.), px(32.)), (px(0.), px(0.)));
+        assert_eq!(thumb(px(100.), px(50.), px(0.), px(0.), px(32.)), (px(0.), px(0.)));
+        assert_eq!(thumb(px(100.), px(50.), px(-10.), px(0.), px(32.)), (px(0.), px(0.)));
     }
 }

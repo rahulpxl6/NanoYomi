@@ -277,7 +277,7 @@ impl Render for ExtSettings {
                     .when(!self.status.is_empty(), |d| d.child(div().py(u(10.)).text_size(u(13.)).text_color(rgb(theme::accent_text())).child(self.status.clone())))
                     .children(rows),
             )
-            .child(crate::scrollbar(self.scroll.clone()))
+            .child(crate::scrollbar("ext-settings-scroll", self.scroll.clone()))
     }
 }
 

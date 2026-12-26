@@ -771,7 +771,7 @@ impl Render for StatsView {
                     .when(cfg!(debug_assertions), |d| d.pb(px(16.))),
             );
 
-        div().relative().size_full().child(content).child(scrollbar(self.scroll.clone()))
+        div().relative().size_full().child(content).child(scrollbar("stats-scroll", self.scroll.clone()))
     }
 }
 

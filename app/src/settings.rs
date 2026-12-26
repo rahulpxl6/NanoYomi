@@ -1850,7 +1850,7 @@ impl Settings {
                                 .border_1()
                                 .border_color(rgb(theme::line()))
                                 .child(rows)
-                                .child(crate::scrollbar(self.font_scroll.clone())),
+                                .child(crate::scrollbar("settings-fonts", self.font_scroll.clone())),
                         )
                 });
                 let note = open.then(|| self.font_failed.clone()).flatten().map(|(name, why)| {
@@ -5355,7 +5355,7 @@ impl Render for Settings {
                             .pb(u(48.))
                             .child(content),
                     )
-                    .child(crate::scrollbar(self.scroll.clone())),
+                    .child(crate::scrollbar("settings-scroll", self.scroll.clone())),
             )
     }
 }

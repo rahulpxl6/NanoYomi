@@ -960,7 +960,7 @@ impl SourcesView {
                     })
                     .children(rows),
             )
-            .child(crate::scrollbar(self.scroll.clone()))
+            .child(crate::scrollbar("sources-scroll-list", self.scroll.clone()))
             .into_any_element()
     }
 
@@ -1119,7 +1119,7 @@ impl SourcesView {
                     })
                     .when(!is_empty, |d| d.child(Self::grid_rows(src_cols, rows))),
             )
-            .child(crate::scrollbar(self.scroll.clone()))
+            .child(crate::scrollbar("sources-scroll-migrate", self.scroll.clone()))
             .into_any_element()
     }
 }
@@ -1271,7 +1271,7 @@ impl Render for SourcesView {
                     })
                     .when(!empty, |d| d.child(body)),
             )
-            .child(crate::scrollbar(self.scroll.clone()))
+            .child(crate::scrollbar("sources-scroll-browse", self.scroll.clone()))
             .children(self.filter_drawer(cx))
     }
 }

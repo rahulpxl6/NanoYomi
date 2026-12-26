@@ -1131,7 +1131,7 @@ impl gpui::Render for Downloads {
                     Some(gpui::IntoElement::into_any_element(btn)),
                 ))
             });
-        div().size_full().child(page).child(crate::scrollbar(self.scroll.clone()))
+        div().size_full().child(page).child(crate::scrollbar("downloads-scroll", self.scroll.clone()))
     }
 }
 

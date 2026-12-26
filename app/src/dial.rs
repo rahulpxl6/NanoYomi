@@ -92,6 +92,10 @@ impl Dial {
         (0..self.labels.len()).filter(|&i| q.is_empty() || self.labels[i].to_lowercase().contains(&q)).collect()
     }
 
+    pub fn is_open(&self) -> bool {
+        matches!(self.phase, Phase::Open)
+    }
+
     fn turn(&mut self, by: isize, cx: &mut Context<Self>) {
         let last = self.shown().len().saturating_sub(1) as isize;
         let to = (self.at as isize + by).clamp(0, last) as usize;

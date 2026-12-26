@@ -1,13 +1,25 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use crate::theme;
 use gpui::{
-    AnyElement, Bounds, BoxShadow, CursorStyle, Decorations, Div, HitboxBehavior, Hsla, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, AppContext, Bounds, BoxShadow, CursorStyle, Decorations, Div, HitboxBehavior, Hsla, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Pixels, Point, ResizeEdge, Size, Stateful, StatefulInteractiveElement, Styled, Tiling, TitlebarOptions, Window,
-    WindowControlArea, WindowDecorations, canvas, div, point, prelude::FluentBuilder, px, rgb, size, transparent_black,
+    WindowControlArea, WindowDecorations, WindowId, canvas, div, point, prelude::FluentBuilder, px, rgb, size, transparent_black,
 };
 
 const BAR: f32 = 32.;
 const BUTTON: f32 = 46.;
 const SHADOW: f32 = 10.;
+
+thread_local! {
+    /// Tracks the last hovered resize edge per window on Linux client-side frames so `on_mouse_move` only repaints on change.
+    static LAST_EDGE: RefCell<HashMap<WindowId, Option<ResizeEdge>>> = RefCell::default();
+}
+
+fn bar_h() -> f32 {
+    f32::from(crate::u(BAR))
+}
 
 pub fn options() -> (TitlebarOptions, Option<WindowDecorations>) {
     let title = Some(crate::ui::APP_NAME.into());
@@ -35,16 +47,20 @@ pub fn viewport(window: &Window) -> Size<Pixels> {
     let full = window.viewport_size();
     let edges = |a: bool, b: bool| (u8::from(!a) + u8::from(!b)) as f32 * (SHADOW + 1.);
     let (across, down) = client(window).map_or((0., 0.), |t| (edges(t.left, t.right), edges(t.top, t.bottom)));
-    size(full.width - px(across), full.height - px(down + if shown(window) { BAR } else { 0. }))
+    size(full.width - px(across), full.height - px(down + if shown(window) { bar_h() } else { 0. }))
 }
 
 pub fn origin(window: &Window) -> (f32, f32) {
     let edge = |tiled: bool| if tiled { 0. } else { SHADOW + 1. };
     let (left, top) = client(window).map_or((0., 0.), |t| (edge(t.left), edge(t.top)));
-    (left, top + if shown(window) { BAR } else { 0. })
+    (left, top + if shown(window) { bar_h() } else { 0. })
 }
 
 pub fn wrap(page: Div, window: &mut Window) -> AnyElement {
+    wrap_with_title(page, None, window)
+}
+
+pub fn wrap_with_title(page: Div, subtitle: Option<&str>, window: &mut Window) -> AnyElement {
     if cfg!(target_os = "macos") {
         return page.into_any_element();
     }
@@ -55,28 +71,34 @@ pub fn wrap(page: Div, window: &mut Window) -> AnyElement {
         .flex()
         .flex_col()
         .bg(rgb(theme::bg()))
-        .children(show.then(|| bar(window)))
+        .children(show.then(|| bar(subtitle, window)))
         .child(div().relative().flex_1().min_h_0().child(page));
     let Some(tiling) = tiling else { return body.into_any_element() };
     window.set_client_inset(px(SHADOW));
     frame(body, tiling)
 }
 
-fn bar(window: &Window) -> Stateful<Div> {
+fn bar(subtitle: Option<&str>, window: &Window) -> Stateful<Div> {
     let linux = !cfg!(windows);
     let maximized = window.is_maximized();
     let mut drag = div()
         .id("titlebar-drag")
         .flex_1()
+        .min_w_0()
         .h_full()
-        .px(px(12.))
+        .px(crate::u(12.))
         .flex()
         .items_center()
+        .gap(crate::u(8.))
         .window_control_area(WindowControlArea::Drag)
         .font_family(crate::fonts::sans())
-        .text_size(px(12.))
+        .text_size(crate::u(12.))
         .text_color(rgb(theme::muted()))
-        .child(crate::ui::APP_NAME);
+        .child(div().flex_none().child(crate::ui::APP_NAME))
+        .when_some(subtitle.filter(|s| !s.is_empty()), |d, sub| {
+            d.child(div().flex_none().text_color(rgb(theme::faint())).child("·"))
+                .child(div().min_w_0().truncate().text_color(rgb(theme::body())).child(sub.to_string()))
+        });
     if linux {
         drag = drag
             .on_mouse_down(MouseButton::Left, |e, window, _| {
@@ -92,32 +114,40 @@ fn bar(window: &Window) -> Stateful<Div> {
         .id("titlebar")
         .flex_none()
         .w_full()
-        .h(px(BAR))
+        .h(crate::u(BAR))
         .flex()
         .bg(rgb(theme::bg()))
         .border_b_1()
         .border_color(rgb(theme::rule()))
         .child(drag)
-        .child(button("min", "icons/win-min.svg", WindowControlArea::Min, false).when(linux, |b| b.on_click(|_, window, _| window.minimize_window())))
+        .child(button("min", "icons/win-min.svg", "Minimize", WindowControlArea::Min, false).when(linux, |b| b.on_click(|_, window, _| window.minimize_window())))
         .child(
-            button("max", if maximized { "icons/win-restore.svg" } else { "icons/win-max.svg" }, WindowControlArea::Max, false)
-                .when(linux, |b| b.on_click(|_, window, _| window.zoom_window())),
+            button(
+                "max",
+                if maximized { "icons/win-restore.svg" } else { "icons/win-max.svg" },
+                if maximized { "Restore" } else { "Maximize" },
+                WindowControlArea::Max,
+                false,
+            )
+            .when(linux, |b| b.on_click(|_, window, _| window.zoom_window())),
         )
-        .child(button("close", "icons/win-close.svg", WindowControlArea::Close, true).when(linux, |b| b.on_click(|_, window, _| window.remove_window())))
+        .child(button("close", "icons/win-close.svg", "Close", WindowControlArea::Close, true).when(linux, |b| b.on_click(|_, window, _| window.remove_window())))
 }
 
-fn button(id: &'static str, icon: &'static str, area: WindowControlArea, close: bool) -> Stateful<Div> {
+fn button(id: &'static str, icon: &'static str, tip: &'static str, area: WindowControlArea, close: bool) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
-        .w(px(BUTTON))
+        .w(crate::u(BUTTON))
         .h_full()
         .flex()
         .items_center()
         .justify_center()
+        .cursor_pointer()
         .window_control_area(area)
+        .tooltip(move |_, cx| cx.new(|_| crate::Tip(tip.into())).into())
         .hover(move |s| s.bg(rgb(if close { 0xC42B1C } else { theme::hover() })))
-        .child(gpui::svg().path(icon).flex_none().size(px(12.)).text_color(rgb(theme::text())))
+        .child(gpui::svg().path(icon).flex_none().size(crate::u(12.)).text_color(rgb(theme::text())))
 }
 
 fn frame(body: Div, tiling: Tiling) -> AnyElement {
@@ -143,7 +173,14 @@ fn frame(body: Div, tiling: Tiling) -> AnyElement {
         .when(!tiling.bottom, |d| d.pb(inset))
         .when(!tiling.left, |d| d.pl(inset))
         .when(!tiling.right, |d| d.pr(inset))
-        .on_mouse_move(|_, window, _| window.refresh())
+        .on_mouse_move(move |e, window, _| {
+            let edge = resize_edge(window, e.position, inset, tiling);
+            let wid = window.window_handle().window_id();
+            let changed = LAST_EDGE.with_borrow_mut(|m| m.insert(wid, edge).flatten() != edge);
+            if changed {
+                window.refresh();
+            }
+        })
         .on_mouse_down(MouseButton::Left, move |e, window, _| {
             if let Some(edge) = resize_edge(window, e.position, inset, tiling) {
                 window.start_window_resize(edge);
@@ -157,7 +194,13 @@ fn frame(body: Div, tiling: Tiling) -> AnyElement {
                 .when(!tiling.left, |d| d.border_l_1())
                 .when(!tiling.right, |d| d.border_r_1())
                 .when(!tiling.is_tiled(), |d| d.shadow(vec![shadow]))
-                .on_mouse_move(|_, _, cx| cx.stop_propagation()),
+                .on_mouse_move(|_, window, cx| {
+                    let wid = window.window_handle().window_id();
+                    if LAST_EDGE.with_borrow_mut(|m| m.remove(&wid).flatten().is_some()) {
+                        window.refresh();
+                    }
+                    cx.stop_propagation();
+                }),
         )
         .into_any_element()
 }

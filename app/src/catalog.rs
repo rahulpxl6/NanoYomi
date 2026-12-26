@@ -347,7 +347,7 @@ impl Catalog {
                         }))),
                 )
                 .child(div().id("local-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.local_scroll).px(u(24.)).pb(u(24.)).children(rows).when(one, |d| d.child(div().py(u(14.)).child(self.icon_input.clone()))))
-                .child(crate::scrollbar(self.local_scroll.clone()))
+                .child(crate::scrollbar("catalog-local", self.local_scroll.clone()))
                 .child(
                     div()
                         .px(u(24.))
@@ -1106,7 +1106,7 @@ impl Render for Catalog {
                 .flex()
                 .flex_col()
                 .child(div().id("repos-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.repos_scroll).child(self.repos(cx)))
-                .child(crate::scrollbar(self.repos_scroll.clone()))
+                .child(crate::scrollbar("catalog-repos", self.repos_scroll.clone()))
                 .into_any_element()
         } else {
             div()
@@ -1144,7 +1144,7 @@ impl Render for Catalog {
                         .flex_1()
                         .min_h_0()
                         .child(list(self.list.clone(), move |ix, _, cx| this.update(cx, |this, cx| this.item(ix, cx))).size_full())
-                        .child(crate::scrollbar(self.list.clone())),
+                        .child(crate::scrollbar("catalog-list", self.list.clone())),
                 )
                 .into_any_element()
         };

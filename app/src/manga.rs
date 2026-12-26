@@ -1141,7 +1141,7 @@ impl MangaView {
                 }))
         });
         let empty = self.store.read(cx).categories().is_empty();
-        let bar = scrollbar(self.cat_scroll.clone());
+        let bar = scrollbar("manga-cats", self.cat_scroll.clone());
         let typed = self.cat_typed.read(cx);
         let preview = typed
             .is_composing()
@@ -2158,7 +2158,7 @@ impl MangaView {
                 this.menu_closed = Some(std::time::Instant::now());
                 cx.notify();
             }));
-        div().flex_none().relative().child(button).when(self.menu, |d| d.child(below_button(div().child(panel).child(scrollbar(self.scan_scroll.clone())), 0))).into_any_element()
+        div().flex_none().relative().child(button).when(self.menu, |d| d.child(below_button(div().child(panel).child(scrollbar("manga-scans", self.scan_scroll.clone())), 0))).into_any_element()
     }
 
     fn blurred_cover(&mut self, cover: Arc<gpui::RenderImage>, cx: &mut Context<Self>) -> Option<Arc<gpui::RenderImage>> {
@@ -3235,7 +3235,7 @@ impl Render for MangaView {
             .size_full()
             .pb(u(if self.select_mode { 76. } else { 24. }))
             .child(list(self.list.clone(), move |ix, _, cx| this.update(cx, |this, cx| this.item(ix, cx))).size_full())
-            .child(crate::scrollbar::tinted(self.list.clone(), if self.store.read(cx).prefs().adaptive_accent {
+            .child(crate::scrollbar::tinted("manga-chapters", self.list.clone(), if self.store.read(cx).prefs().adaptive_accent {
                 self.accent_color(cx)
             } else {
                 theme::faint()

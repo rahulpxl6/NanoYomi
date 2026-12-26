@@ -486,6 +486,6 @@ impl Render for Feed {
                 )
             })
             .children(rows);
-        div().size_full().child(page).child(crate::scrollbar(self.scroll.clone()))
+        div().size_full().child(page).child(crate::scrollbar("feed-scroll", self.scroll.clone()))
     }
 }

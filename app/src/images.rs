@@ -63,10 +63,25 @@ fn decode_limits() -> Limits {
     limits
 }
 
+/// Exact logical placement and backing texture dimensions for one tile inside a [`TileBand`].
+/// Opaque multi-tile bands include a 1px bottom/right texel gutter copied from the neighboring row/column
+/// so bilinear sampling never bleeds clamped edge pixels into seams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub tex_w: u32,
+    pub tex_h: u32,
+}
+
 /// One horizontally-and-vertically tiled image band (row-major `tiles`, `cols` tiles per row).
 #[derive(Clone)]
 pub struct TileBand {
     pub tiles: Vec<Arc<RenderImage>>,
+    pub rects: Vec<TileRect>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub cols: usize,
     pub width: u32,
     pub height: u32,
@@ -87,7 +102,13 @@ impl PictureData {
         let width = s.width.0.max(0) as u32;
         let height = s.height.0.max(0) as u32;
         PictureData {
-            bands: vec![TileBand { tiles: vec![img], cols: 1, width, height }],
+            bands: vec![TileBand {
+                tiles: vec![img],
+                rects: vec![TileRect { x: 0, y: 0, w: width, h: height, tex_w: width, tex_h: height }],
+                cols: 1,
+                width,
+                height,
+            }],
             width,
             height,
         }
@@ -1405,27 +1426,62 @@ fn single_band(img: DynamicImage) -> TileBand {
     tile_band(img, dim, dim)
 }
 
+/// Returns true if `img` has no transparent pixels, so interior tiles can safely share a 1px gutter texel.
+fn is_opaque_image(img: &DynamicImage) -> bool {
+    match img {
+        DynamicImage::ImageLuma8(_) | DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgb16(_) | DynamicImage::ImageRgb32F(_) => true,
+        DynamicImage::ImageLumaA8(buf) => buf.as_raw().as_chunks::<2>().0.iter().all(|p| p[1] == 255),
+        DynamicImage::ImageRgba8(buf) => buf.as_raw().as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+        DynamicImage::ImageLumaA16(buf) => buf.as_raw().as_chunks::<2>().0.iter().all(|p| p[1] == u16::MAX),
+        DynamicImage::ImageRgba16(buf) => buf.as_raw().as_chunks::<4>().0.iter().all(|p| p[3] == u16::MAX),
+        _ => !img.color().has_alpha(),
+    }
+}
+
 /// Splits `img` into a 2D row-major grid of tiles each `<= tile_w × tile_h`.
+/// Opaque multi-tile images include a 1px shared gutter texel on interior right/bottom seams
+/// while keeping every texture strictly within `tile_w × tile_h`.
 pub fn tile_band(img: DynamicImage, tile_w: u32, tile_h: u32) -> TileBand {
     let (w, h) = (img.width(), img.height());
     let tw = tile_w.max(1);
     let th = tile_h.max(1);
     if w <= tw && h <= th {
-        return TileBand { tiles: vec![to_render(img)], cols: 1, width: w, height: h };
+        return TileBand {
+            tiles: vec![to_render(img)],
+            rects: vec![TileRect { x: 0, y: 0, w, h, tex_w: w, tex_h: h }],
+            cols: 1,
+            width: w,
+            height: h,
+        };
     }
-    let cols = (w.div_ceil(tw)).max(1) as usize;
-    let rows = (h.div_ceil(th)).max(1) as usize;
-    let mut tiles = Vec::with_capacity(cols * rows);
-    for r in 0..rows {
-        let y = (r as u32) * th;
-        let ch = th.min(h.saturating_sub(y));
-        for c in 0..cols {
-            let x = (c as u32) * tw;
-            let cw = tw.min(w.saturating_sub(x));
-            tiles.push(to_render(img.crop_imm(x, y, cw, ch)));
+    let overlap = u32::from(is_opaque_image(&img));
+    let step_w = if w > tw && tw > 1 { tw - overlap } else { tw };
+    let step_h = if h > th && th > 1 { th - overlap } else { th };
+    let mut tiles = Vec::new();
+    let mut rects = Vec::new();
+    let mut cols = 0usize;
+    let mut y = 0u32;
+    while y < h {
+        let ch = step_h.min(h - y);
+        let pad_b = if y + ch < h { overlap } else { 0 };
+        let tex_h = ch + pad_b;
+        let mut x = 0u32;
+        let mut row_cols = 0usize;
+        while x < w {
+            let cw = step_w.min(w - x);
+            let pad_r = if x + cw < w { overlap } else { 0 };
+            let tex_w = cw + pad_r;
+            tiles.push(to_render(img.crop_imm(x, y, tex_w, tex_h)));
+            rects.push(TileRect { x, y, w: cw, h: ch, tex_w, tex_h });
+            x += cw;
+            row_cols += 1;
         }
+        if cols == 0 {
+            cols = row_cols;
+        }
+        y += ch;
     }
-    TileBand { tiles, cols, width: w, height: h }
+    TileBand { tiles, rects, cols: cols.max(1), width: w, height: h }
 }
 
 /// Paged decode transform returning a 2D-tiled `PictureData`.
@@ -1745,12 +1801,23 @@ mod tests {
         assert_eq!(strip.bands.len(), 1);
         assert!(strip.bands[0].tiles.iter().all(|t| t.size(0).width.0 as u32 == 720 && t.size(0).height.0 as u32 <= MAX_TILE_DIM));
 
-        // 2D tiling splits a wide+tall canvas across both axes.
+        // 2D tiling splits a wide+tall canvas across both axes with 1px opaque gutter overlap.
         let wide_tall = tile_band(red(900, 700), 400, 400);
         assert_eq!(wide_tall.cols, 3);
         assert_eq!(wide_tall.tiles.len(), 6);
+        assert_eq!(wide_tall.rects.len(), 6);
+        assert_eq!(wide_tall.rects[0], TileRect { x: 0, y: 0, w: 399, h: 399, tex_w: 400, tex_h: 400 });
+        assert_eq!(wide_tall.rects[5], TileRect { x: 798, y: 399, w: 102, h: 301, tex_w: 102, tex_h: 301 });
+        assert!(wide_tall.tiles.iter().all(|t| t.size(0).width.0 as u32 <= 400 && t.size(0).height.0 as u32 <= 400));
         let p = Arc::new(PictureData::from_bands(vec![wide_tall]));
         assert_eq!(picture_size(&p), (900, 700));
+
+        // Transparent multi-tile images skip the 1px overlap so alpha pixels never double-blend.
+        let clear = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(900, 700, image::Rgba([0, 0, 0, 128])));
+        let clear_band = tile_band(clear, 400, 400);
+        assert_eq!(clear_band.cols, 3);
+        assert_eq!(clear_band.rects[0], TileRect { x: 0, y: 0, w: 400, h: 400, tex_w: 400, tex_h: 400 });
+        assert_eq!(clear_band.rects[5], TileRect { x: 800, y: 400, w: 100, h: 300, tex_w: 100, tex_h: 300 });
 
         // Odd-width vertical split_wide yields halves 100 and 101 -> picture_size reports true max width 101!
         let odd_split = fit_width_tiled(500, Filter::None, false, false, true, false, false, (1280., 800.), MAX_TILE_DIM)(red(201, 100));
@@ -1758,10 +1825,13 @@ mod tests {
         assert_eq!((odd_split.bands[0].width, odd_split.bands[1].width), (100, 101));
         assert_eq!((odd_split.width, odd_split.height), (101, 200));
 
-        // split_tall caps row height to 1536.
+        // split_tall caps texture height at 1536 while keeping exact logical coverage (4001 = 1535 + 1535 + 931).
         let split = fit_width_tiled(100, Filter::None, false, true, false, false, false, (1280., 800.), MAX_TILE_DIM)(red(100, 4001));
         let heights: Vec<u32> = split.bands[0].tiles.iter().map(|t| t.size(0).height.0 as u32).collect();
-        assert_eq!(heights, [1536, 1536, 929]);
+        let logical: Vec<u32> = split.bands[0].rects.iter().map(|r| r.h).collect();
+        assert_eq!(heights, [1536, 1536, 931]);
+        assert_eq!(logical, [1535, 1535, 931]);
+        assert_eq!(logical.iter().sum::<u32>(), 4001);
 
         // Vertical rotate_wide respects viewport orientation.
         let rot_land = fit_width_tiled(400, Filter::None, false, false, false, false, true, (1600., 900.), MAX_TILE_DIM)(red(800, 400));

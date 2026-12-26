@@ -297,7 +297,7 @@ impl Root {
                                 .child(div().flex().items_center().gap(u(5.)).child(crate::ui::kbd("Enter")).child("Open"))
                                 .child(div().flex().items_center().gap(u(5.)).child(crate::ui::kbd("Esc")).child("Close")),
                         )
-                        .child(crate::scrollbar(p.scroll.clone())),
+                        .child(crate::scrollbar("palette-scroll", p.scroll.clone())),
                 )
                 // Fades in and rises a little. The state is dropped while closed, so it plays on every open.
                 .with_animation("palette-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(gpui::ease_out_quint()), |d, t| {

@@ -501,7 +501,7 @@ impl Render for Migrate {
                     .when(self.targets.is_empty(), |d| d.child(div().pt(u(24.)).text_color(rgb(theme::muted())).child("No other sources installed. Add one in Extensions.")))
                     .children(rows),
             )
-            .child(crate::scrollbar(self.scroll.clone()))
+            .child(crate::scrollbar("migrate-scroll", self.scroll.clone()))
             .child(
                 div()
                     .px(u(40.))

@@ -490,7 +490,7 @@ impl Render for GlobalSearch {
                 d.child(div().pt(u(24.)).text_color(rgb(theme::muted())).child(message))
             })
             .children(rows);
-        div().size_full().child(page).child(crate::scrollbar(self.scroll.clone()))
+        div().size_full().child(page).child(crate::scrollbar("global-scroll", self.scroll.clone()))
     }
 }
 

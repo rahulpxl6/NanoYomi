@@ -9,7 +9,7 @@ use crate::{Source, drop_images, pill, theme};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, Bounds, Context, DispatchPhase, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString, Size, StatefulInteractiveElement, Styled,
+    ObjectFit, ParentElement, Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString, Size, StatefulInteractiveElement, Styled, StyledImage,
     UniformListScrollHandle, Window, canvas, div, img, list, point, prelude::FluentBuilder, px, relative, rgb,
     uniform_list, LineCap, PathBuilder, PathStyle, StrokeOptions,
 };
@@ -30,6 +30,8 @@ const WHEEL_STEP: f32 = 80.;
 const ZOOM_MIN: f32 = 0.5;
 const ZOOM_MAX: f32 = 3.;
 const ZOOM_STEP: f32 = 0.25;
+/// A page's height divided by its width until its header or pixels are measured.
+const PAGE_RATIO: f32 = 1.42;
 /// How long one page may take before it's given up on.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(45);
 /// How many pages download at once.
@@ -97,11 +99,202 @@ enum Menu {
     Keys,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Segment {
     chapter: usize,
     start: usize,
     len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StripEntry {
+    Page(usize),
+    Divider(usize),
+    Footer,
+}
+
+fn strip_len(segments: &[Segment]) -> usize {
+    let total_pages: usize = segments.iter().map(|s| s.len).sum();
+    if total_pages == 0 && segments.is_empty() {
+        return 0;
+    }
+    total_pages + segments.len().saturating_sub(1) + 1
+}
+
+fn strip_entry(segments: &[Segment], item_ix: usize) -> StripEntry {
+    let mut cursor = 0usize;
+    for (k, seg) in segments.iter().enumerate() {
+        if k > 0 {
+            if item_ix == cursor {
+                return StripEntry::Divider(k);
+            }
+            cursor += 1;
+        }
+        if item_ix < cursor + seg.len {
+            return StripEntry::Page(seg.start + (item_ix - cursor));
+        }
+        cursor += seg.len;
+    }
+    StripEntry::Footer
+}
+
+fn page_to_strip_ix(segments: &[Segment], page_ix: usize) -> usize {
+    for (k, seg) in segments.iter().enumerate() {
+        if page_ix >= seg.start && page_ix < seg.start + seg.len {
+            return page_ix + k;
+        }
+    }
+    page_ix + segments.len().saturating_sub(1)
+}
+
+fn strip_to_page_ix(segments: &[Segment], item_ix: usize) -> usize {
+    let total_pages: usize = segments.iter().map(|s| s.len).sum();
+    match strip_entry(segments, item_ix) {
+        StripEntry::Page(p) => p,
+        StripEntry::Divider(k) => segments[k].start,
+        StripEntry::Footer => total_pages.saturating_sub(1),
+    }
+}
+
+/// How the vertical strip moves, tracked in page indices and column-width units.
+#[derive(Default)]
+struct Track {
+    top: usize,
+    offset: f32,
+    /// Current rendered column width in logical px, so zoom/resize isn't mistaken for scrolling.
+    col: f32,
+    back: f32,
+    /// The top page was entered from its end while scrolling up.
+    from_below: bool,
+    /// How far down the top page the scrubber landed (0..=1), held while that page finishes loading.
+    landed: Option<f32>,
+    /// True after scrolling up past slack.
+    up: bool,
+    /// Ratio each page was last laid out with.
+    laid: HashMap<usize, f32>,
+}
+
+impl Track {
+    fn follow(&mut self, top: usize, offset: f32, slack: f32) {
+        let moved = match top.cmp(&self.top) {
+            std::cmp::Ordering::Less => f32::NEG_INFINITY,
+            std::cmp::Ordering::Equal => offset - self.offset,
+            std::cmp::Ordering::Greater => f32::INFINITY,
+        };
+        if top != self.top {
+            self.from_below = top < self.top;
+            self.landed = None;
+        } else if let (Some(part), Some(laid)) = (&mut self.landed, self.laid.get(&top))
+            && *laid > 0.
+        {
+            *part = (*part + moved / laid).clamp(0., 1.);
+        }
+        (self.top, self.offset) = (top, offset);
+        if moved == 0. {
+            return;
+        }
+        let up = moved < 0.;
+        if up == self.up {
+            self.back = 0.;
+        } else {
+            self.back += moved.abs();
+            if self.back > slack {
+                self.up = up;
+                self.back = 0.;
+            }
+        }
+    }
+
+    fn land(&mut self, top: usize, offset: f32, slack: f32, part: f32, ratio: f32) {
+        self.follow(top, offset, slack);
+        self.from_below = false;
+        self.landed = Some(part.clamp(0., 1.));
+        self.laid.insert(top, ratio);
+    }
+
+    /// How far to shift the scroll offset to keep a page's bottom edge in place when it grows.
+    fn hold(&self, ratio: f32) -> f32 {
+        let laid = self.laid.get(&self.top).copied().unwrap_or(ratio);
+        if self.from_below { ratio - laid } else { 0. }
+    }
+
+    fn shift_front(&mut self, drop_pages: usize) {
+        self.top = self.top.saturating_sub(drop_pages);
+        shift_map(&mut self.laid, drop_pages);
+    }
+}
+
+fn shift_set(set: &mut HashSet<usize>, drop: usize) {
+    if drop == 0 {
+        return;
+    }
+    let old = std::mem::take(set);
+    for i in old {
+        if i >= drop {
+            set.insert(i - drop);
+        }
+    }
+}
+
+fn shift_map<V>(map: &mut HashMap<usize, V>, drop: usize) {
+    if drop == 0 {
+        return;
+    }
+    let old = std::mem::take(map);
+    for (k, v) in old {
+        if k >= drop {
+            map.insert(k - drop, v);
+        }
+    }
+}
+
+fn vertical_raw_ratio((w, h): (u32, u32), split_wide: bool, rotate_wide: bool, viewport: (f32, f32)) -> f32 {
+    if w == 0 || h == 0 {
+        return PAGE_RATIO;
+    }
+    if split_wide && w > h {
+        let half = (w / 2).max(1) as f32;
+        let other = (w - w / 2).max(1) as f32;
+        (h as f32 / half) + (h as f32 / other)
+    } else if rotate_wide && images::should_rotate_wide((w, h), viewport) {
+        w as f32 / h as f32
+    } else {
+        h as f32 / w as f32
+    }
+}
+
+/// Computes continuous fractional pages scrolled past `first` inside the active chapter segment.
+fn pages_past(spans: &[(f32, f32)], last: bool, view: f32) -> f32 {
+    let Some(&(top, bottom)) = spans.first() else { return 0. };
+    if last && spans.len() == 1 {
+        let max_scroll = (bottom - top - view).max(0.);
+        return if max_scroll <= 1. { 1. } else { (-top / max_scroll).clamp(0., 1.) };
+    }
+    let h = (bottom - top).max(1.);
+    (-top / h).clamp(0., 1.)
+}
+
+/// Device-pixel snaps a tile rect and adds at least 1 device pixel of opaque gutter overlap when upscaling.
+fn snap_tile_bounds(r: images::TileRect, sx: f32, sy: f32, dev_scale: f32) -> (f32, f32, f32, f32) {
+    let ds = dev_scale.max(1.);
+    let snap = |v: f32| (v * ds).round() / ds;
+    let x0 = snap(r.x as f32 * sx);
+    let y0 = snap(r.y as f32 * sy);
+    let x1 = snap((r.x + r.w) as f32 * sx);
+    let y1 = snap((r.y + r.h) as f32 * sy);
+    let w = if r.tex_w > r.w {
+        let padded = snap((r.x + r.tex_w) as f32 * sx) - x0;
+        if sx >= 1. { padded.max((x1 - x0) + 1. / ds) } else { padded.max(x1 - x0) }
+    } else {
+        (x1 - x0).max(1. / ds)
+    };
+    let h = if r.tex_h > r.h {
+        let padded = snap((r.y + r.tex_h) as f32 * sy) - y0;
+        if sy >= 1. { padded.max((y1 - y0) + 1. / ds) } else { padded.max(y1 - y0) }
+    } else {
+        (y1 - y0).max(1. / ds)
+    };
+    (x0, y0, w, h)
 }
 
 pub struct Reader {
@@ -131,8 +324,11 @@ pub struct Reader {
     /// Active click-and-drag pan gesture: `(start_mouse, start_pan, moved_past_threshold)`.
     drag_pan: Option<(Point<Pixels>, Point<f32>, bool)>,
     /// Boundary page previews for adjacent chapters (chapter index -> decoded small thumbnail).
-    adj_previews: HashMap<usize, Option<Picture>>,
+    adj_previews: HashMap<usize, Picture>,
     adj_fetching: HashSet<usize>,
+    adj_retry_after: HashMap<usize, (Instant, u8)>,
+    preview_gen: u64,
+    preview_cancel: Arc<std::sync::atomic::AtomicU64>,
     /// Guided panel-by-panel reading mode (YACReader-style).
     panel_mode: bool,
     panel_idx: usize,
@@ -183,6 +379,10 @@ pub struct Reader {
     chapter_query: String,
     downloaded: HashSet<String>,
     strip: ListState,
+    track: Track,
+    /// Decoded/measured `(w, h)` keyed by full page key so aspect ratios survive cache eviction.
+    sizes: HashMap<String, (u32, u32)>,
+    scrub_at: f32,
     inflight: HashSet<usize>,
     /// Pages that failed. They're retried when the reader moves.
     failed: HashSet<usize>,
@@ -246,6 +446,9 @@ impl EventEmitter<ReaderEvent> for Reader {}
 impl Drop for Reader {
     fn drop(&mut self) {
         self.cancel_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.preview_cancel.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let previews: Vec<_> = self.adj_previews.drain().flat_map(|(_, p)| p.to_vec()).collect();
+        crate::queue_drop_images(previews);
         page_cache::clear_incognito();
         crate::discord::clear();
     }
@@ -345,6 +548,9 @@ impl Reader {
             drag_pan: None,
             adj_previews: HashMap::new(),
             adj_fetching: HashSet::new(),
+            adj_retry_after: HashMap::new(),
+            preview_gen: 0,
+            preview_cancel: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             panel_mode: false,
             panel_idx: 0,
             panel_boxes: HashMap::new(),
@@ -395,6 +601,9 @@ impl Reader {
             next_empty: false,
             store_smart_scale: prefs.reader_smart_scale,
             strip: ListState::new(0, ListAlignment::Top, px(1500.)),
+            track: Track::default(),
+            sizes: HashMap::new(),
+            scrub_at: 0.,
             inflight: HashSet::new(),
             failed: HashSet::new(),
             fetched: HashSet::new(),
@@ -447,6 +656,274 @@ impl Reader {
         self.chrome = true;
         self.chrome_until = Instant::now() + for_;
         self.schedule_hide(cx);
+    }
+
+    pub fn window_title(&self) -> String {
+        let manga = self.manga["title"].as_str().unwrap_or_default().trim();
+        let chapter = self.chapters.get(self.chapter).and_then(|c| c["name"].as_str()).unwrap_or_default().trim();
+        match (manga.is_empty(), chapter.is_empty()) {
+            (false, false) => format!("{manga} — {chapter}"),
+            (false, true) => manga.to_string(),
+            (true, false) => chapter.to_string(),
+            (true, true) => String::new(),
+        }
+    }
+
+    fn bump_preview_gen(&mut self) -> u64 {
+        self.preview_gen += 1;
+        self.preview_cancel.store(self.preview_gen, std::sync::atomic::Ordering::Relaxed);
+        self.preview_gen
+    }
+
+    pub fn release_previews(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.bump_preview_gen();
+        self.adj_fetching.clear();
+        self.adj_retry_after.clear();
+        let old: Vec<_> = self.adj_previews.drain().flat_map(|(_, p)| p.to_vec()).collect();
+        drop_images(cx, window, old);
+    }
+
+    fn strip_pos(&self, page_ix: usize) -> usize {
+        page_to_strip_ix(&self.segments, page_ix)
+    }
+
+    fn page_index_of(&self, chapter_idx: usize, local_idx: usize) -> Option<usize> {
+        let seg = self.segments.iter().find(|s| s.chapter == chapter_idx)?;
+        (local_idx < seg.len).then_some(seg.start + local_idx)
+    }
+
+    fn set_raw_size(&mut self, i: usize, size: (u32, u32), cx: &mut Context<Self>) {
+        if i >= self.pages.len() {
+            return;
+        }
+        let base_key = self.base_page_key(i);
+        if self.raw_sizes.insert(base_key, size) != Some(size) {
+            if self.raw_sizes.len() > 256 {
+                let keep_keys: HashSet<String> = (0..self.pages.len()).map(|idx| self.base_page_key(idx)).collect();
+                self.raw_sizes.retain(|k, _| keep_keys.contains(k));
+            }
+            if self.mode == Mode::Vertical && !self.sizes.contains_key(&self.key(i)) {
+                let sx = self.strip_pos(i);
+                self.strip.remeasure_items(sx..sx + 1);
+                cx.notify();
+            }
+        }
+    }
+
+    fn set_size(&mut self, i: usize, size: (u32, u32), cx: &mut Context<Self>) {
+        if i >= self.pages.len() {
+            return;
+        }
+        if self.sizes.insert(self.key(i), size) != Some(size) && self.mode == Mode::Vertical {
+            let sx = self.strip_pos(i);
+            self.strip.remeasure_items(sx..sx + 1);
+            cx.notify();
+        }
+    }
+
+    fn ratio(&self, i: usize) -> f32 {
+        if let Some(&(w, h)) = self.sizes.get(&self.key(i)) {
+            return h as f32 / w.max(1) as f32;
+        }
+        if let Some(&raw) = self.raw_sizes.get(&self.base_page_key(i)) {
+            let dbl = self.effective_dbl();
+            let vp = (f32::from(self.viewport.width), f32::from(self.viewport.height));
+            return vertical_raw_ratio(raw, self.split_wide, self.rotate_wide && !dbl && !self.split_wide, vp);
+        }
+        PAGE_RATIO
+    }
+
+    fn landing(&self, i: usize, part: f32) -> f32 {
+        let seg = self.segment(i);
+        let tall = self.ratio(i) * self.column_width() * self.zoom;
+        let p = part.clamp(0., 1.);
+        if i + 1 == seg.start + seg.len {
+            let most = (tall - f32::from(self.viewport.height)).max(0.);
+            p * most
+        } else {
+            p * tall
+        }
+    }
+
+    /// Holds the reading position still when a page entered from below or jumped to by the slider grows after header/decode measurement.
+    fn track_strip(&mut self) {
+        let col = (self.column_width() * self.zoom).max(1.);
+        if (self.track.col - col).abs() > 0.01 {
+            self.track.col = col;
+            return;
+        }
+        let at = self.strip.logical_scroll_top();
+        let StripEntry::Page(top_page) = strip_entry(&self.segments, at.item_ix) else {
+            return;
+        };
+        let slack = f32::from(self.viewport.height) / 4. / col;
+        self.track.follow(top_page, f32::from(at.offset_in_item) / col, slack);
+        self.reading_up = self.track.up;
+        let ratio = self.ratio(top_page);
+        if self.track.laid.get(&top_page).is_none_or(|laid| (*laid - ratio).abs() < 0.001) {
+            return;
+        }
+        let offset = match self.track.landed {
+            Some(part) => self.landing(top_page, part) / col,
+            None => (self.track.offset + self.track.hold(ratio)).max(0.),
+        };
+        if (offset - self.track.offset).abs() > 0.001 {
+            self.track.offset = offset;
+            self.track.laid.insert(top_page, ratio);
+            self.strip.scroll_to(ListOffset { item_ix: self.strip_pos(top_page), offset_in_item: px(offset * col) });
+        }
+    }
+
+    fn vertical_progress(&self) -> f32 {
+        let seg = self.segment(self.page);
+        if seg.len == 0 {
+            return 0.;
+        }
+        if self.scrubbing {
+            return self.scrub_at.clamp(0., 1.);
+        }
+        let view = f32::from(self.strip.viewport_bounds().size.height);
+        let end = seg.start + seg.len;
+        let at = self.strip.logical_scroll_top();
+        let top_page = strip_to_page_ix(&self.segments, at.item_ix);
+        let first = top_page.clamp(seg.start, end - 1);
+        let col = (self.column_width() * self.zoom).max(1.);
+        let height = |i: usize| {
+            self.strip
+                .bounds_for_item(self.strip_pos(i))
+                .map_or_else(|| self.ratio(i) * col, |b| f32::from(b.size.height))
+        };
+        let mut bottom = if matches!(strip_entry(&self.segments, at.item_ix), StripEntry::Page(p) if p == first) {
+            -f32::from(at.offset_in_item)
+        } else {
+            0.
+        };
+        let spans: Vec<(f32, f32)> = (first..end)
+            .map(|i| {
+                let top = bottom;
+                bottom += height(i);
+                (top, bottom)
+            })
+            .take_while(|(top, _)| *top < 2. * view.max(1.))
+            .collect();
+        let p = (first - seg.start) as f32 + pages_past(&spans, first + 1 >= end, view);
+        (p / seg.len as f32).clamp(0., 1.)
+    }
+
+    /// Keeps only `prev 1 + active + next 1` segments in Vertical mode so long marathons stay bounded in RAM and `ListState`.
+    /// Returns the number of pages dropped from the front so callers can shift cached page indices.
+    fn evict_old_segments(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) -> usize {
+        if self.mode != Mode::Vertical || self.scrubbing || self.segments.is_empty() {
+            return 0;
+        }
+        let Some(active_idx) = self.segments.iter().position(|s| self.page >= s.start && self.page < s.start + s.len) else {
+            return 0;
+        };
+        let mut released_imgs = Vec::new();
+        let mut evicted_chapters = HashSet::new();
+        let mut dropped_front = 0usize;
+
+        // Trim front segments older than `prev 1`.
+        if active_idx >= 2 {
+            let drop_segs = active_idx - 1;
+            let drop_pages = self.segments[drop_segs].start;
+            let drop_strip_items = drop_pages + drop_segs;
+            dropped_front = drop_pages;
+            for seg in &self.segments[..drop_segs] {
+                evicted_chapters.insert(seg.chapter);
+            }
+            for i in 0..drop_pages {
+                let k = self.key(i);
+                self.held_keys.remove(&k);
+                self.sizes.remove(&k);
+                self.raw_sizes.remove(&self.base_page_key(i));
+                if let Some(p) = self.cache.update(cx, |c, _| c.remove(&k)) {
+                    released_imgs.extend(p.to_vec());
+                }
+            }
+            self.pages.drain(0..drop_pages);
+            self.segments.drain(0..drop_segs);
+            for seg in &mut self.segments {
+                seg.start -= drop_pages;
+            }
+            self.page -= drop_pages;
+            self.auto_bg_page = if self.auto_bg_page == usize::MAX || self.auto_bg_page < drop_pages {
+                usize::MAX
+            } else {
+                self.auto_bg_page - drop_pages
+            };
+            self.shown = if self.shown.1 >= drop_pages { (self.shown.0, self.shown.1 - drop_pages) } else { (usize::MAX, 0) };
+            shift_set(&mut self.inflight, drop_pages);
+            shift_set(&mut self.failed, drop_pages);
+            shift_set(&mut self.fetched, drop_pages);
+            shift_set(&mut self.retried, drop_pages);
+            shift_map(&mut self.loading, drop_pages);
+            shift_set(&mut self.warmed, drop_pages);
+            shift_set(&mut self.warming, drop_pages);
+            shift_set(&mut self.stale, drop_pages);
+            shift_map(&mut self.panel_boxes, drop_pages);
+            self.track.shift_front(drop_pages);
+            self.strip.splice(0..drop_strip_items, 0);
+        }
+
+        // Trim trailing segments beyond `next 1` (if user scrolled back after reading ahead).
+        let active_idx = self.segments.iter().position(|s| self.page >= s.start && self.page < s.start + s.len).unwrap_or(0);
+        if !self.next_loading && self.segments.len() > active_idx + 2 {
+            let keep_segs = active_idx + 2;
+            let cut_pages = self.segments[keep_segs].start;
+            let old_footer = strip_len(&self.segments).saturating_sub(1);
+            let cut_strip = cut_pages + keep_segs.saturating_sub(1);
+            for seg in &self.segments[keep_segs..] {
+                evicted_chapters.insert(seg.chapter);
+            }
+            for i in cut_pages..self.pages.len() {
+                let k = self.key(i);
+                self.held_keys.remove(&k);
+                self.sizes.remove(&k);
+                self.raw_sizes.remove(&self.base_page_key(i));
+                if let Some(p) = self.cache.update(cx, |c, _| c.remove(&k)) {
+                    released_imgs.extend(p.to_vec());
+                }
+            }
+            self.pages.truncate(cut_pages);
+            self.segments.truncate(keep_segs);
+            self.inflight.retain(|&i| i < cut_pages);
+            self.failed.retain(|&i| i < cut_pages);
+            self.fetched.retain(|&i| i < cut_pages);
+            self.retried.retain(|&i| i < cut_pages);
+            self.loading.retain(|&i, _| i < cut_pages);
+            self.warmed.retain(|&i| i < cut_pages);
+            self.warming.retain(|&i| i < cut_pages);
+            self.stale.retain(|&i| i < cut_pages);
+            self.panel_boxes.retain(|&i, _| i < cut_pages);
+            self.track.laid.retain(|&i, _| i < cut_pages);
+            self.next_failed = None;
+            self.next_empty = false;
+            if old_footer > cut_strip {
+                self.strip.splice(cut_strip..old_footer, 0);
+            }
+        }
+
+        if !evicted_chapters.is_empty() {
+            let first_ch = self.segments.first().map_or(self.chapter, |s| s.chapter);
+            let last_ch = self.segments.last().map_or(self.chapter, |s| s.chapter);
+            let mut keep_preview = HashSet::new();
+            if let Some(p) = self.adjacent(first_ch, false, cx) {
+                keep_preview.insert(p);
+            }
+            if let Some(n) = self.adjacent(last_ch, true, cx) {
+                keep_preview.insert(n);
+            }
+            let stale_previews: Vec<usize> = self.adj_previews.keys().copied().filter(|k| !keep_preview.contains(k)).collect();
+            for ch in stale_previews {
+                if let Some(pic) = self.adj_previews.remove(&ch) {
+                    released_imgs.extend(pic.to_vec());
+                }
+                self.adj_retry_after.remove(&ch);
+            }
+        }
+        drop_images(cx, window, released_imgs);
+        dropped_front
     }
 
     pub fn leave_fullscreen(&self, window: &mut Window) {
@@ -606,6 +1083,9 @@ impl Reader {
             self.split_step = false;
         }
         self.last_effective_dbl = dbl_now;
+        if self.rotate_wide {
+            self.sizes.clear();
+        }
         if !self.pages.is_empty() {
             self.release_all(window, cx);
             self.inflight.clear();
@@ -748,10 +1228,12 @@ impl Reader {
     }
 
     fn glide_by(&mut self, dy: f32, cx: &mut Context<Self>) {
-        if self.glide == 0. {
-            self.glide_at = Instant::now();
+        let now = Instant::now();
+        if self.glide == 0. || now.duration_since(self.glide_at) > crate::glide::LOST {
+            self.glide = 0.;
+            self.glide_at = now;
         }
-        self.glide += dy;
+        self.glide = crate::glide::add(self.glide, dy);
         cx.notify();
     }
 
@@ -987,11 +1469,15 @@ impl Reader {
 
     fn set_crop_borders(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.crop_borders = on;
+        self.sizes.clear();
         self.save_layout_pref(cx, |p| p.reader_crop_borders = on, |r| r.crop_borders = Some(on));
         if !self.pages.is_empty() {
             self.release_all(Some(window), cx);
             self.inflight.clear();
             self.bump_generation();
+            if self.mode == Mode::Vertical {
+                self.strip.remeasure();
+            }
             self.sync(Some(window), cx);
         }
         cx.notify();
@@ -1098,9 +1584,7 @@ impl Reader {
         }
         self.notice = None;
         self.release_all(None, cx);
-        let old_previews: Vec<_> = self.adj_previews.drain().filter_map(|(_, p)| p).flat_map(|p| p.to_vec()).collect();
-        crate::drop_images(cx, None, old_previews);
-        self.adj_fetching.clear();
+        self.release_previews(None, cx);
         self.chapter = index;
         self.duplicates = skipped_releases(&self.chapters, index, self.store.read(cx).prefs().reader_skip_duplicates);
         {
@@ -1132,6 +1616,9 @@ impl Reader {
         self.next_failed = None;
         self.next_empty = false;
         self.raw_sizes.clear();
+        self.sizes.clear();
+        self.track = Track::default();
+        self.scrub_at = 0.;
         self.panel_idx = 0;
         self.panel_boxes.clear();
         self.reading_up = false;
@@ -1196,9 +1683,9 @@ impl Reader {
                             } else {
                                 start.min(this.pages.len() - 1)
                             };
-                            this.strip.reset(this.pages.len() + 1);
+                            this.strip.reset(strip_len(&this.segments));
                             if this.page > 0 {
-                                this.strip.scroll_to(ListOffset { item_ix: this.page, offset_in_item: px(0.) });
+                                this.strip.scroll_to(ListOffset { item_ix: this.strip_pos(this.page), offset_in_item: px(0.) });
                             }
                             this.status = "Loading page…".into();
                             this.sync(None, cx);
@@ -1359,9 +1846,10 @@ impl Reader {
                             this.next_empty = false;
                             let start = this.pages.len();
                             let added = new_pages.len();
+                            let insert_at = start + this.segments.len().saturating_sub(1);
                             this.segments.push(Segment { chapter: next_idx, start, len: added });
                             this.pages.extend(new_pages);
-                            this.strip.splice(start..start, added);
+                            this.strip.splice(insert_at..insert_at, added + 1);
                             this.load_next(cx);
                         }
                     }
@@ -1491,6 +1979,8 @@ impl Reader {
         let rtl = self.rtl;
         let generation = self.generation;
         let cancel = self.cancel_token(generation);
+        let seg = self.segment(page_ix);
+        let (chapter_idx, local_idx) = (seg.chapter, page_ix - seg.start);
         let known_dims = self.raw_sizes.get(&self.base_page_key(page_ix)).copied();
         cx.spawn(async move |this, cx| {
             let Ok(raw) = load_raw_bytes(page, source, incognito, session, cancel.clone(), cx).await else { return };
@@ -1512,8 +2002,9 @@ impl Reader {
                 if this.generation != generation {
                     return;
                 }
-                this.panel_boxes.insert(page_ix, boxes);
-                if this.panel_mode && this.page == page_ix {
+                let Some(cur_ix) = this.page_index_of(chapter_idx, local_idx) else { return };
+                this.panel_boxes.insert(cur_ix, boxes);
+                if this.panel_mode && this.page == cur_ix {
                     this.apply_active_panel_frame(cx);
                 }
                 cx.notify();
@@ -1770,9 +2261,11 @@ impl Reader {
         self.loading.clear();
         self.bump_generation();
         self.glide = 0.;
+        self.track = Track::default();
+        self.scrub_at = 0.;
         if !self.pages.is_empty() {
-            self.strip.reset(self.pages.len() + 1);
-            self.strip.scroll_to(ListOffset { item_ix: self.page, offset_in_item: px(0.) });
+            self.strip.reset(strip_len(&self.segments));
+            self.strip.scroll_to(ListOffset { item_ix: self.strip_pos(self.page), offset_in_item: px(0.) });
         }
         self.sync(Some(window), cx);
         cx.notify();
@@ -2022,6 +2515,8 @@ impl Reader {
 
     fn fetch_page(&mut self, i: usize, cache_only: bool, cx: &mut Context<Self>) {
         let page = self.pages[i].clone();
+        let seg = self.segment(i);
+        let (chapter_idx, local_idx) = (seg.chapter, i - seg.start);
         let source = self.source.for_chapter(&page);
         let key = self.key(i);
         let mode = self.mode;
@@ -2098,6 +2593,15 @@ impl Reader {
                 };
                 if cache_only { return Ok(None) }
                 let dims = images::image_dimensions(&bytes);
+                if let Some(d) = dims {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.generation == generation
+                            && let Some(cur_i) = this.page_index_of(chapter_idx, local_idx)
+                        {
+                            this.set_raw_size(cur_i, d, cx);
+                        }
+                    });
+                }
                 let res = match mode {
                     Mode::Paged => {
                         images::decode_bytes_with_priority_and_dims(
@@ -2133,52 +2637,54 @@ impl Reader {
                 if this.generation != generation {
                     return; // the chapter or mode changed, so this page was never shown
                 }
-                this.inflight.remove(&i);
+                let Some(cur_i) = this.page_index_of(chapter_idx, local_idx) else {
+                    if let Ok(Some((pic, _))) = result {
+                        drop_images(cx, None, pic.to_vec());
+                    }
+                    return;
+                };
+                this.inflight.remove(&cur_i);
                 if cache_only {
-                    this.warming.remove(&i);
+                    this.warming.remove(&cur_i);
                     if result.is_ok() {
-                        this.warmed.insert(i);
+                        this.warmed.insert(cur_i);
                     }
                     this.load_next(cx);
                     return;
                 }
                 let (behind, ahead) = this.window_for(this.store.read(cx).prefs().reader_preload);
                 match result {
-                    Ok(Some((picture, dims))) if i + behind >= this.page && i <= this.page + ahead => {
-                        this.warmed.insert(i);
-                        this.stale.remove(&i);
+                    Ok(Some((picture, dims))) if cur_i + behind >= this.page && cur_i <= this.page + ahead => {
+                        this.warmed.insert(cur_i);
+                        this.stale.remove(&cur_i);
                         if let Some(d) = dims {
-                            let base_key = this.base_page_key(i);
-                            this.raw_sizes.insert(base_key, d);
-                            if this.raw_sizes.len() > 256 {
-                                let lo = this.page.saturating_sub(behind.max(16));
-                                let hi = (this.page + ahead.max(32)).min(this.pages.len().saturating_sub(1));
-                                let keep_keys: HashSet<String> = (lo..=hi).map(|idx| this.base_page_key(idx)).collect();
-                                this.raw_sizes.retain(|k, _| keep_keys.contains(k));
-                            }
+                            this.set_raw_size(cur_i, d, cx);
                         }
+                        let pic_sz = picture_size(&picture);
                         this.held_keys.insert(key.clone());
                         let evicted = this.cache.update(cx, |c, _| c.insert(key, picture));
                         drop_images(cx, None, evicted);
-                        if this.panel_mode && (i == this.page || i == this.page + 1) {
-                            this.ensure_panels_for(i, cx);
+                        this.set_size(cur_i, pic_sz, cx);
+                        if this.panel_mode && (cur_i == this.page || cur_i == this.page + 1) {
+                            this.ensure_panels_for(cur_i, cx);
                         }
                         if this.mode == Mode::Vertical {
-                            this.strip.remeasure_items(i..i + 1);
-                        } else if this.effective_double_page() && i == this.page + 1 && this.last_visible(cx) + 1 >= this.pages.len() {
+                            let sx = this.strip_pos(cur_i);
+                            this.strip.remeasure_items(sx..sx + 1);
+                        } else if this.effective_double_page() && cur_i == this.page + 1 && this.last_visible(cx) + 1 >= this.pages.len() {
                             this.save_progress(cx);
                         }
                     }
                     Ok(_) => {}
                     Err(e) => {
-                        this.failed.insert(i);
-                        if i == this.page {
+                        this.failed.insert(cur_i);
+                        if cur_i == this.page {
                             this.status = format!("Couldn't load this page: {e}").into();
                         } else {
-                            tracing::warn!(target: "reader", "page {i}: {e}");
+                            tracing::warn!(target: "reader", "page {cur_i}: {e}");
                         }
-                        if this.retried.insert(i) {
-                            this.retry_later(i, cx);
+                        if this.retried.insert(cur_i) {
+                            this.retry_later(cur_i, cx);
                         }
                     }
                 }
@@ -2192,11 +2698,16 @@ impl Reader {
     /// Tries a failed page once more shortly after.
     fn retry_later(&mut self, i: usize, cx: &mut Context<Self>) {
         let generation = self.generation;
+        let seg = self.segment(i);
+        let (chapter_idx, local_idx) = (seg.chapter, i - seg.start);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RETRY_AFTER).await;
             let _ = this.update(cx, |this, cx| {
-                if this.generation == generation && this.failed.remove(&i) {
-                    this.fetched.remove(&i);
+                if this.generation == generation
+                    && let Some(cur_i) = this.page_index_of(chapter_idx, local_idx)
+                    && this.failed.remove(&cur_i)
+                {
+                    this.fetched.remove(&cur_i);
                     this.load_next(cx);
                     cx.notify();
                 }
@@ -2230,16 +2741,22 @@ impl Reader {
     }
 
     fn request_adj_preview(&mut self, chapter_idx: usize, last_page: bool, cx: &mut Context<Self>) {
-        if self.adj_previews.contains_key(&chapter_idx) || !self.adj_fetching.insert(chapter_idx) {
+        if self.adj_previews.contains_key(&chapter_idx)
+            || self.adj_retry_after.get(&chapter_idx).is_some_and(|(at, tries)| *tries >= 3 || Instant::now() < *at)
+            || !self.adj_fetching.insert(chapter_idx)
+        {
             return;
         }
-        let Some(chapter) = self.chapters.get(chapter_idx).cloned() else { return };
+        let Some(chapter) = self.chapters.get(chapter_idx).cloned() else {
+            self.adj_fetching.remove(&chapter_idx);
+            return;
+        };
         let source = self.source.clone();
         let title = self.manga["title"].as_str().unwrap_or_default().to_string();
         let incognito = self.store.read(cx).prefs().incognito;
         let session = page_cache::incognito_session();
-        let cur_gen = self.generation;
-        let cancel = self.cancel_token(cur_gen);
+        let preview_gen = self.preview_gen;
+        let cancel = images::CancelToken::Shared(self.preview_cancel.clone(), preview_gen);
         cx.spawn(async move |this, cx| {
             let pages: Result<Vec<Value>, String> = if source.id == crate::local::SOURCE_ID {
                 let path = PathBuf::from(chapter["url"].as_str().unwrap_or_default());
@@ -2282,14 +2799,27 @@ impl Reader {
                         None => {
                             let timer = cx.background_executor().timer(Duration::from_secs(12));
                             match within(timer, psrc.call(cx, "download", json!({ "page": page }))).await {
-                                Ok(val) => val.as_str().map(PathBuf::from).and_then(|path| {
-                                    let kept = if incognito { page_cache::put_incognito(&cache_key, path.clone(), session) } else { page_cache::put(&cache_key, path.clone()) };
-                                    let b = std::fs::read(&kept).ok();
-                                    if kept == path {
-                                        let _ = std::fs::remove_file(&path);
+                                Ok(val) => {
+                                    if let Some(path) = val.as_str().map(PathBuf::from) {
+                                        let k = cache_key.clone();
+                                        cx.background_executor()
+                                            .spawn(async move {
+                                                let kept = if incognito {
+                                                    page_cache::put_incognito(&k, path.clone(), session)
+                                                } else {
+                                                    page_cache::put(&k, path.clone())
+                                                };
+                                                let b = std::fs::read(&kept).ok();
+                                                if kept == path {
+                                                    let _ = std::fs::remove_file(&path);
+                                                }
+                                                b
+                                            })
+                                            .await
+                                    } else {
+                                        None
                                     }
-                                    b
-                                }),
+                                }
                                 Err(_) => None,
                             }
                         }
@@ -2307,13 +2837,44 @@ impl Reader {
             };
             let _ = this.update(cx, |this, cx| {
                 this.adj_fetching.remove(&chapter_idx);
-                if this.generation != cur_gen {
+                if this.preview_gen != preview_gen {
                     if let Some(p) = pic {
                         crate::drop_images(cx, None, p.to_vec());
                     }
                     return;
                 }
-                this.adj_previews.insert(chapter_idx, pic);
+                let first_ch = this.segments.first().map_or(this.chapter, |s| s.chapter);
+                let last_ch = this.segments.last().map_or(this.chapter, |s| s.chapter);
+                let still_adjacent = this.adjacent(first_ch, false, cx) == Some(chapter_idx)
+                    || this.adjacent(last_ch, true, cx) == Some(chapter_idx);
+                if !still_adjacent {
+                    if let Some(p) = pic {
+                        crate::drop_images(cx, None, p.to_vec());
+                    }
+                    return;
+                }
+                match pic {
+                    Some(p) => {
+                        this.adj_retry_after.remove(&chapter_idx);
+                        this.adj_previews.insert(chapter_idx, p);
+                    }
+                    None => {
+                        let tries = this.adj_retry_after.get(&chapter_idx).map_or(1, |(_, n)| n.saturating_add(1));
+                        let delay = Duration::from_secs(5 * 3u64.pow(u32::from(tries.saturating_sub(1)).min(2)));
+                        this.adj_retry_after.insert(chapter_idx, (Instant::now() + delay, tries));
+                        if tries < 3 {
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(delay).await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.preview_gen == preview_gen {
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                }
                 cx.notify();
             });
         })
@@ -2340,24 +2901,28 @@ impl Reader {
     fn scrub_to(&mut self, pos: Point<Pixels>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let seg = self.segment(self.page);
         let n = seg.len;
-        if n < 2 {
+        if n == 0 {
             return;
         }
         let vertical = self.mode == Mode::Vertical && !self.store.read(cx).prefs().reader_force_horizontal_seekbar;
-        let t = if vertical {
-            f32::from(pos.y - bounds.origin.y) / f32::from(bounds.size.height)
+        let t = (if vertical {
+            f32::from(pos.y - bounds.origin.y) / f32::from(bounds.size.height).max(1.)
         } else if self.rtl && self.mode == Mode::Paged {
-            f32::from(bounds.origin.x + bounds.size.width - pos.x) / f32::from(bounds.size.width)
+            f32::from(bounds.origin.x + bounds.size.width - pos.x) / f32::from(bounds.size.width).max(1.)
         } else {
-            f32::from(pos.x - bounds.origin.x) / f32::from(bounds.size.width)
-        };
-        let i = seg.start + scrub_index(t, n);
-        if i == self.page {
-            return;
-        }
-        self.reading_up = i < self.page;
+            f32::from(pos.x - bounds.origin.x) / f32::from(bounds.size.width).max(1.)
+        })
+        .clamp(0., 1.);
         match self.mode {
             Mode::Paged => {
+                if n < 2 {
+                    return;
+                }
+                let i = seg.start + scrub_index(t, n);
+                if i == self.page {
+                    return;
+                }
+                self.reading_up = i < self.page;
                 self.page = i;
                 self.split_step = false;
                 self.status = "Loading page…".into();
@@ -2366,34 +2931,76 @@ impl Reader {
                     self.ensure_panels_for(self.page, cx);
                 }
             }
-            Mode::Vertical => self.strip.scroll_to(ListOffset { item_ix: i, offset_in_item: px(0.) }),
+            Mode::Vertical => {
+                self.glide = 0.;
+                self.auto_scrolling = false;
+                self.scrub_at = t;
+                let part_total = t * n as f32;
+                let local_i = (part_total.floor() as usize).min(n - 1);
+                let part = (part_total - local_i as f32).clamp(0., 1.);
+                let target = seg.start + local_i;
+                let col = (self.column_width() * self.zoom).max(1.);
+                let slack = f32::from(self.viewport.height) / 4. / col;
+                let into = self.landing(target, part);
+                self.track.land(target, into / col, slack, part, self.ratio(target));
+                self.reading_up = target < self.page;
+                self.strip.scroll_to(ListOffset { item_ix: self.strip_pos(target), offset_in_item: px(into) });
+            }
         }
         cx.notify();
     }
 
     fn scrubber(&self, cx: &mut Context<Self>) -> AnyElement {
         let seg = self.segment(self.page);
-        let n = seg.len;
+        let n = seg.len.max(1);
         let local_page = self.page.saturating_sub(seg.start);
         let vertical = self.mode == Mode::Vertical && !self.store.read(cx).prefs().reader_force_horizontal_seekbar;
+        let is_v_mode = self.mode == Mode::Vertical;
         let (vw, vh) = (f32::from(self.viewport.width), f32::from(self.viewport.height));
         let length = if vertical { vh - f32::from(crate::u(72. + 112.)) } else { (vw * 0.6).min(f32::from(crate::u(640.))) };
         let step = dot_step(length, n);
-        let flip = self.rtl && !vertical;
-        let at = |i: usize| relative(if flip { 1. - i as f32 / (n - 1) as f32 } else { i as f32 / (n - 1) as f32 });
-        let dot = |i: usize, size: f32, color: u32| {
+        let flip = self.rtl && self.mode == Mode::Paged;
+        let at_frac = |f: f32| relative(if flip { 1. - f.clamp(0., 1.) } else { f.clamp(0., 1.) });
+        let at = |i: usize| at_frac(if n > 1 { i as f32 / (n - 1) as f32 } else { 0. });
+        let active_frac = if is_v_mode {
+            self.vertical_progress()
+        } else if n > 1 {
+            local_page as f32 / (n - 1) as f32
+        } else {
+            0.
+        };
+        let dot_at = |frac: f32, size: f32, color: u32| {
             let d = div().absolute().size(crate::u(size)).rounded_full().bg(rgb(color));
             let half = crate::u(-size / 2.);
-            if vertical { d.top(at(i)).mt(half).left(relative(0.5)).ml(half) } else { d.left(at(i)).ml(half).top(relative(0.5)).mt(half) }
+            if vertical { d.top(at_frac(frac)).mt(half).left(relative(0.5)).ml(half) } else { d.left(at_frac(frac)).ml(half).top(relative(0.5)).mt(half) }
         };
         let rail = div().absolute().bg(rgb(theme::line()));
         let rail = if vertical { rail.top_0().bottom_0().left(relative(0.5)).w(px(2.)).ml(px(-1.)) } else { rail.left_0().right_0().top(relative(0.5)).h(px(2.)).mt(px(-1.)) };
+        let fill_track = div().absolute().bg(rgb(theme::accent()));
+        let fill_track = if vertical {
+            fill_track.top_0().h(relative(active_frac)).left(relative(0.5)).w(px(2.)).ml(px(-1.))
+        } else if flip {
+            fill_track.right_0().w(relative(active_frac)).top(relative(0.5)).h(px(2.)).mt(px(-1.))
+        } else {
+            fill_track.left_0().w(relative(active_frac)).top(relative(0.5)).h(px(2.)).mt(px(-1.))
+        };
         let last_shown = self.last_visible(cx).saturating_sub(seg.start).min(n.saturating_sub(1));
-        let dots = (0..n).filter(|i| i % step == 0 || *i == n - 1).map(|i| dot(i, 5., if i <= last_shown { theme::muted() } else { theme::line() }));
+        let dots = (0..n).filter(|i| n > 1 && (i % step == 0 || *i == n - 1)).map(|i| {
+            let f = i as f32 / (n - 1) as f32;
+            let done = if is_v_mode { f <= active_frac + 0.001 } else { i <= last_shown };
+            dot_at(f, 5., if done { theme::muted() } else { theme::line() })
+        });
         let label = self.scrubbing.then(|| {
-            let text = if last_shown > local_page { format!("{}–{}", local_page + 1, last_shown + 1) } else { format!("{}", local_page + 1) };
+            let text = if is_v_mode {
+                let target_local = ((self.scrub_at * n as f32).floor() as usize).min(n - 1);
+                format!("{} / {} · {}%", target_local + 1, n, (self.scrub_at * 100.).round() as usize)
+            } else if last_shown > local_page {
+                format!("{}–{}", local_page + 1, last_shown + 1)
+            } else {
+                format!("{}", local_page + 1)
+            };
             let l = div().absolute().font_family(crate::fonts::mono()).text_size(crate::u(12.)).text_color(rgb(theme::text())).bg(rgb(theme::surface())).px_1().rounded(crate::u(4.)).whitespace_nowrap().child(text);
-            if vertical { l.right(crate::u(30.)).top(at(local_page)).mt(crate::u(-9.)) } else { l.bottom(crate::u(22.)).left(at(local_page)).ml(crate::u(-12.)) }
+            if vertical { l.right(crate::u(30.)).top(at_frac(active_frac)).mt(crate::u(-9.)) } else { l.bottom(crate::u(22.)).left(if is_v_mode { at_frac(active_frac) } else { at(local_page) }).ml(crate::u(-12.)) }
         });
 
         // Listening on the whole window keeps a drag going when the pointer leaves the bar.
@@ -2414,8 +3021,14 @@ impl Reader {
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
                     let _ = e.update(cx, |r, cx| {
-                        if r.scrubbing && ev.pressed_button == Some(MouseButton::Left) {
+                        if !r.scrubbing {
+                            return;
+                        }
+                        if ev.pressed_button == Some(MouseButton::Left) {
                             r.scrub_to(ev.position, bounds, window, cx);
+                        } else {
+                            r.scrubbing = false;
+                            r.show_chrome(Duration::from_secs(3), cx);
                         }
                     });
                 }
@@ -2435,7 +3048,7 @@ impl Reader {
         .absolute()
         .size_full();
 
-        let track = div().relative().child(rail).children(dots).child(dot(local_page, 13., theme::text())).children(label).child(hit);
+        let track = div().relative().child(rail).child(fill_track).children(dots).child(dot_at(active_frac, 13., theme::text())).children(label).child(hit);
         let track = if vertical { track.w(crate::u(20.)).h_full() } else { track.h(crate::u(20.)).w(px(length)) };
         let pad = crate::u(10.);
         let hover = cx.listener(|this, hovered: &bool, _, cx| {
@@ -3008,7 +3621,7 @@ impl Reader {
                     .flex_1()
                     .min_h_0()
                     .when(len == 0, |d| d.child(div().p(crate::u(16.)).text_size(crate::u(13.)).text_color(rgb(theme::muted())).child("No chapters match.")))
-                    .when(len > 0, |d| d.child(list).child(crate::scrollbar(self.chapter_scroll.clone()))),
+                    .when(len > 0, |d| d.child(list).child(crate::scrollbar("reader-chapters", self.chapter_scroll.clone()))),
             );
         above_bar(panel)
     }
@@ -3084,16 +3697,14 @@ impl Reader {
                 cx.notify();
             }
             (Mode::Vertical, "home") => {
-                self.reading_up = false;
+                self.reading_up = true;
                 self.strip.scroll_to_reveal_item(0);
-                self.page = 0;
                 cx.notify();
             }
             (Mode::Vertical, "end") if !self.pages.is_empty() => {
                 self.reading_up = false;
                 let last = self.pages.len() - 1;
-                self.strip.scroll_to_reveal_item(last);
-                self.page = last;
+                self.strip.scroll_to_reveal_item(self.strip_pos(last));
                 cx.notify();
             }
             (Mode::Vertical, "left") if !ev.is_held => self.prev_chapter(cx),
@@ -3109,203 +3720,233 @@ impl Reader {
 
     fn strip_item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let col = self.column_width() * self.zoom;
-        if ix >= self.pages.len() {
-            let last_chapter = self.segments.last().map_or(self.chapter, |s| s.chapter);
-            let prev = self.adjacent(self.chapter, false, cx);
-            let next = self.adjacent(last_chapter, true, cx);
-            if let Some(pi) = prev {
-                self.request_adj_preview(pi, true, cx);
-            }
-            if let Some(ni) = next {
-                self.request_adj_preview(ni, false, cx);
-            }
-            let preview_card = |id: &'static str, caption: &'static str, idx: usize, open_end: bool, this: &Self| {
-                let title = this.chapters.get(idx).and_then(|c| c["name"].as_str()).unwrap_or("Chapter").to_string();
-                let pic = this.adj_previews.get(&idx).and_then(|p| p.clone());
-                div()
-                    .id(id)
-                    .w(crate::u(200.))
-                    .p(crate::u(10.))
-                    .rounded(crate::u(12.))
-                    .bg(rgb(theme::surface()))
-                    .border_1()
-                    .border_color(rgb(theme::line()))
-                    .flex()
-                    .items_center()
-                    .gap(crate::u(10.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme::hover())).border_color(rgb(theme::accent())))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(crate::u(46.))
-                            .h(crate::u(66.))
-                            .rounded(crate::u(6.))
-                            .overflow_hidden()
-                            .bg(rgb(theme::bg()))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .map(|d| match pic {
-                                Some(p) => d.child(picture_element(&p, f32::from(crate::u(46.)))),
-                                None => d.child(div().font_family(crate::fonts::mono()).text_size(crate::u(10.)).text_color(rgb(theme::faint())).child("…")),
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(crate::u(3.))
-                            .child(div().font_family(crate::fonts::mono()).text_size(crate::u(10.)).text_color(rgb(theme::faint())).child(caption))
-                            .child(div().text_size(crate::u(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).line_clamp(2).text_color(rgb(theme::text())).child(title)),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.open_chapter(idx, if open_end { usize::MAX } else { 0 }, cx);
-                    }))
-            };
-            let label: SharedString = if self.next_loading {
-                "Loading next chapter…".into()
-            } else if next.is_some() {
-                "Load next chapter →".into()
-            } else {
-                "You're on the latest chapter".into()
-            };
-            return div()
-                .w_full()
-                .pt_12()
-                .pb(crate::u(120.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(crate::u(14.))
-                .when(prev.is_some() || next.is_some(), |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .justify_center()
-                            .gap(crate::u(12.))
-                            .when_some(prev, |d, pi| d.child(preview_card("prev-preview", "PREVIOUS CHAPTER", pi, true, self)))
-                            .when_some(next, |d, ni| d.child(preview_card("next-preview", "NEXT CHAPTER", ni, false, self))),
-                    )
-                })
-                .when_some(self.next_failed.clone(), |d, err| {
-                    let skip_to = next.filter(|_| self.next_empty).and_then(|i| self.adjacent(i, true, cx));
-                    d.child(div().text_size(crate::u(12.)).text_color(rgb(theme::accent_text())).child(err))
+        match strip_entry(&self.segments, ix) {
+            StripEntry::Footer => {
+                let last_chapter = self.segments.last().map_or(self.chapter, |s| s.chapter);
+                let prev = self.adjacent(self.chapter, false, cx);
+                let next = self.adjacent(last_chapter, true, cx);
+                if let Some(pi) = prev {
+                    self.request_adj_preview(pi, true, cx);
+                }
+                if let Some(ni) = next {
+                    self.request_adj_preview(ni, false, cx);
+                }
+                let preview_card = |id: &'static str, caption: &'static str, idx: usize, open_end: bool, this: &Self| {
+                    let title = this.chapters.get(idx).and_then(|c| c["name"].as_str()).unwrap_or("Chapter").to_string();
+                    let pic = this.adj_previews.get(&idx).cloned();
+                    div()
+                        .id(id)
+                        .w(crate::u(200.))
+                        .p(crate::u(10.))
+                        .rounded(crate::u(12.))
+                        .bg(rgb(theme::surface()))
+                        .border_1()
+                        .border_color(rgb(theme::line()))
+                        .flex()
+                        .items_center()
+                        .gap(crate::u(10.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(theme::hover())).border_color(rgb(theme::accent())))
                         .child(
                             div()
+                                .flex_none()
+                                .w(crate::u(46.))
+                                .h(crate::u(66.))
+                                .rounded(crate::u(6.))
+                                .overflow_hidden()
+                                .bg(rgb(theme::bg()))
                                 .flex()
-                                .gap(crate::u(12.))
-                                .child(pill("retry-next-chapter", "Retry", false).on_click(cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.next_failed = None;
-                                    this.next_empty = false;
-                                    this.append_next_chapter(cx);
-                                    cx.notify();
-                                })))
-                                .when_some(skip_to, |d, target| {
-                                    d.child(pill("skip-next-chapter", "Skip chapter →", true).on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.open_chapter(target, 0, cx);
-                                    })))
+                                .items_center()
+                                .justify_center()
+                                .map(|d| match pic {
+                                    Some(p) => d.child(picture_element(&p, f32::from(crate::u(46.)), this.scale)),
+                                    None => d.child(div().font_family(crate::fonts::mono()).text_size(crate::u(10.)).text_color(rgb(theme::faint())).child("…")),
                                 }),
                         )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .justify_center()
-                        .gap(crate::u(12.))
-                        .when(prev.is_some(), |d| {
-                            d.child(pill("prev-chapter", "← Previous chapter", false).on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.prev_chapter(cx)
-                            })))
-                        })
-                        .when(self.next_failed.is_none(), |d| {
-                            d.child(pill("next-chapter", label, next.is_some()).on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(ni) = next {
-                                    this.next_failed = None;
-                                    if this.store.read(cx).prefs().reader_always_transition {
-                                        this.open_chapter(ni, 0, cx);
-                                    } else {
-                                        this.append_next_chapter(cx);
-                                    }
-                                    cx.notify();
-                                }
-                            })))
-                        }),
-                )
-                .into_any_element();
-        }
-        let body = match self.peek_page(&self.key(ix), cx) {
-            Some(picture) => picture_element(&picture, col).into_any_element(),
-            None => {
-                let seg = self.segment(ix);
-                let local_page = ix - seg.start;
-                let failed = self.failed.contains(&ix);
-                let slot = self.inflight.contains(&ix).then(|| self.loading.get(&ix).cloned()).flatten();
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(crate::u(3.))
+                                .child(div().font_family(crate::fonts::mono()).text_size(crate::u(10.)).text_color(rgb(theme::faint())).child(caption))
+                                .child(div().text_size(crate::u(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).line_clamp(2).text_color(rgb(theme::text())).child(title)),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_chapter(idx, if open_end { usize::MAX } else { 0 }, cx);
+                        }))
+                };
+                let label: SharedString = if self.next_loading {
+                    "Loading next chapter…".into()
+                } else if next.is_some() {
+                    "Load next chapter →".into()
+                } else {
+                    "You're on the latest chapter".into()
+                };
                 div()
-                    .w(px(col))
-                    .h(px(col * 1.42))
+                    .w_full()
+                    .pt_12()
+                    .pb(crate::u(120.))
                     .flex()
                     .flex_col()
-                    .gap(crate::u(12.))
                     .items_center()
-                    .justify_center()
-                    .text_color(rgb(theme::muted()))
-                    .child(if failed { div().child(format!("Couldn't load page {}", local_page + 1)).into_any_element() } else { spinner(ix, slot) })
-                    .when(failed, |d| {
-                        d.child(div().id(("retry-page", ix)).child(pill("retry", "Retry", false).on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.retry_page(ix, cx)
-                        }))))
+                    .gap(crate::u(14.))
+                    .when(prev.is_some() || next.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .justify_center()
+                                .gap(crate::u(12.))
+                                .when_some(prev, |d, pi| d.child(preview_card("prev-preview", "PREVIOUS CHAPTER", pi, true, self)))
+                                .when_some(next, |d, ni| d.child(preview_card("next-preview", "NEXT CHAPTER", ni, false, self))),
+                        )
                     })
+                    .when_some(self.next_failed.clone(), |d, err| {
+                        let skip_to = next.filter(|_| self.next_empty).and_then(|i| self.adjacent(i, true, cx));
+                        d.child(div().text_size(crate::u(12.)).text_color(rgb(theme::accent_text())).child(err))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(crate::u(12.))
+                                    .child(pill("retry-next-chapter", "Retry", false).on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.next_failed = None;
+                                        this.next_empty = false;
+                                        this.append_next_chapter(cx);
+                                        cx.notify();
+                                    })))
+                                    .when_some(skip_to, |d, target| {
+                                        d.child(pill("skip-next-chapter", "Skip chapter →", true).on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_chapter(target, 0, cx);
+                                        })))
+                                    }),
+                            )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .gap(crate::u(12.))
+                            .when(prev.is_some(), |d| {
+                                d.child(pill("prev-chapter", "← Previous chapter", false).on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.prev_chapter(cx)
+                                })))
+                            })
+                            .when(self.next_failed.is_none(), |d| {
+                                d.child(pill("next-chapter", label, next.is_some()).on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(ni) = next {
+                                        this.next_failed = None;
+                                        if this.store.read(cx).prefs().reader_always_transition {
+                                            this.open_chapter(ni, 0, cx);
+                                        } else {
+                                            this.append_next_chapter(cx);
+                                        }
+                                        cx.notify();
+                                    }
+                                })))
+                            }),
+                    )
                     .into_any_element()
             }
-        };
-        let seg = self.segment(ix);
-        let is_chapter_start = ix == seg.start && seg.start > 0;
-        let gap = if ix + 1 < self.pages.len() { self.page_gap as f32 * self.zoom } else { 0. };
-        let page_el = div()
-            .w_full()
-            .when(gap > 0., |d| d.pb(px(gap)))
-            .flex()
-            .justify_center()
-            .child(div().relative().flex_none().left(px(self.pan.x)).child(body));
-
-        if is_chapter_start {
-            let name = self.chapters.get(seg.chapter).and_then(|c| c["name"].as_str()).unwrap_or("Chapter").to_string();
-            let divider = div()
-                .w_full()
-                .py(crate::u(48.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(crate::u(16.))
-                .child(div().w(px((col * 0.25).min(180.))).h(px(1.)).bg(rgb(theme::line())))
-                .child(
-                    div()
-                        .text_size(crate::u(14.))
-                        .text_color(rgb(theme::muted()))
-                        .font_family(crate::fonts::mono())
-                        .child(name),
-                )
-                .child(div().w(px((col * 0.25).min(180.))).h(px(1.)).bg(rgb(theme::line())));
-
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(divider)
-                .child(page_el)
-                .into_any_element()
-        } else {
-            page_el.into_any_element()
+            StripEntry::Divider(seg_idx) => {
+                let seg = self.segments.get(seg_idx).copied().unwrap_or(Segment { chapter: self.chapter, start: 0, len: 0 });
+                let name = self.chapters.get(seg.chapter).and_then(|c| c["name"].as_str()).unwrap_or("Chapter").to_string();
+                div()
+                    .id(("chapter-divider", seg.chapter))
+                    .w_full()
+                    .py(crate::u(48.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(crate::u(16.))
+                    .child(div().w(px((col * 0.25).min(180.))).h(px(1.)).bg(rgb(theme::line())))
+                    .child(
+                        div()
+                            .text_size(crate::u(14.))
+                            .text_color(rgb(theme::muted()))
+                            .font_family(crate::fonts::mono())
+                            .child(name),
+                    )
+                    .child(div().w(px((col * 0.25).min(180.))).h(px(1.)).bg(rgb(theme::line())))
+                    .into_any_element()
+            }
+            StripEntry::Page(page_ix) => {
+                let ratio = self.ratio(page_ix);
+                self.track.laid.insert(page_ix, ratio);
+                let seg = self.segment(page_ix);
+                let body = match self.peek_page(&self.key(page_ix), cx) {
+                    Some(picture) => picture_element(&picture, col, self.scale).into_any_element(),
+                    None => {
+                        let local_page = page_ix.saturating_sub(seg.start);
+                        let failed = self.failed.contains(&page_ix);
+                        let slot = self.inflight.contains(&page_ix).then(|| self.loading.get(&page_ix).cloned()).flatten();
+                        let tall = col * ratio;
+                        // Tall strips repeat the spinner/retry so feedback stays visible anywhere inside the placeholder.
+                        let notes = if ratio > 3. { (tall / f32::from(self.viewport.height).max(1.)).ceil().clamp(1., 12.) as usize } else { 1 };
+                        let note = |n: usize| {
+                            let anim_id = page_ix.wrapping_mul(16).wrapping_add(n);
+                            div()
+                                .id(("page-note", anim_id))
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(crate::u(12.))
+                                .items_center()
+                                .justify_center()
+                                .child(if failed {
+                                    div().child(format!("Couldn't load page {}", local_page + 1)).into_any_element()
+                                } else {
+                                    spinner_at(anim_id, local_page, slot.clone())
+                                })
+                                .when(failed, |d| {
+                                    let retry_id = SharedString::from(format!("retry-{page_ix}-{n}"));
+                                    d.child(
+                                        div()
+                                            .id(retry_id)
+                                            .h(crate::u(crate::ui::PILL_H))
+                                            .px(crate::u(20.))
+                                            .rounded(crate::u(crate::ui::PILL_H / 2.))
+                                            .border_1()
+                                            .border_color(rgb(theme::line()))
+                                            .text_color(rgb(theme::text()))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(theme::hover())))
+                                            .child("Retry")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.retry_page(page_ix, cx)
+                                            })),
+                                    )
+                                })
+                        };
+                        div()
+                            .id(("page-wait", page_ix))
+                            .w(px(col))
+                            .h(px(tall))
+                            .flex()
+                            .flex_col()
+                            .text_color(rgb(theme::muted()))
+                            .children((0..notes).map(note))
+                            .into_any_element()
+                    }
+                };
+                let gap = if page_ix + 1 < seg.start + seg.len { self.page_gap as f32 * self.zoom } else { 0. };
+                div()
+                    .w_full()
+                    .when(gap > 0., |d| d.pb(px(gap)))
+                    .flex()
+                    .justify_center()
+                    .child(div().relative().flex_none().left(px(self.pan.x)).child(body))
+                    .into_any_element()
+            }
         }
     }
 
@@ -3542,12 +4183,16 @@ fn above_bar(panel: gpui::Stateful<gpui::Div>) -> AnyElement {
     div().absolute().bottom(crate::u(84.)).left_0().right_0().flex().justify_center().child(panel).into_any_element()
 }
 
-/// A ring that spins, then fills as the page arrives, with its number below.
 fn spinner(ix: usize, slot: Option<Arc<AtomicU8>>) -> AnyElement {
+    spinner_at(ix, ix, slot)
+}
+
+/// A ring that spins, then fills as the page arrives, with its local page number below and a unique animation ID.
+fn spinner_at(anim_id: usize, display_ix: usize, slot: Option<Arc<AtomicU8>>) -> AnyElement {
     let ring = div()
         .flex_none()
         .size(crate::u(40.))
-        .with_animation(("page-spinner", ix), Animation::new(Duration::from_millis(900)).repeat(), move |d, t| {
+        .with_animation(("page-spinner", anim_id), Animation::new(Duration::from_millis(900)).repeat(), move |d, t| {
             let pct = slot.as_ref().map_or(NO_PROGRESS, |s| s.load(Ordering::Relaxed));
             d.child(
                 canvas(
@@ -3567,7 +4212,7 @@ fn spinner(ix: usize, slot: Option<Arc<AtomicU8>>) -> AnyElement {
                 .size_full(),
             )
         });
-    div().flex().flex_col().items_center().gap(crate::u(12.)).child(ring).child(format!("Page {}", ix + 1)).into_any_element()
+    div().flex().flex_col().items_center().gap(crate::u(12.)).child(ring).child(format!("Page {}", display_ix + 1)).into_any_element()
 }
 
 /// Strokes `sweep` radians of a circle from angle `from`, clockwise.
@@ -3655,19 +4300,31 @@ fn fit_pair((lw, lh): (u32, u32), (rw, rh): (u32, u32), gap: f32, viewport: Size
     (h * lr, h * rr, h)
 }
 
-/// Sizes every tile explicitly. GPUI's own aspect ratio let tall pages run past the window.
-fn picture_element(picture: &Picture, width: f32) -> impl IntoElement {
+/// Renders tiles with `ObjectFit::Fill`, device-pixel snapped edges, and 1px opaque gutter overlap
+/// so bilinear scaling and sub-pixel rounding never leave hairline seams between tiles.
+fn picture_element(picture: &Picture, width: f32, dev_scale: f32) -> impl IntoElement {
+    let ds = dev_scale.max(1.);
+    let snap = |v: f32| (v * ds).round() / ds;
     div().flex().flex_col().children(picture.bands.iter().map(|band| {
-        let cols = band.cols.max(1);
-        let scale = width / band.width.max(1) as f32;
-        div().flex().flex_col().children(band.tiles.chunks(cols).map(|row| {
-            div().flex().flex_row().children(row.iter().map(|tile| {
+        let bw = band.width.max(1) as f32;
+        let bh = band.height.max(1) as f32;
+        let draw_w = snap(width).max(1. / ds);
+        let draw_h = snap(width * bh / bw).max(1. / ds);
+        let sx = draw_w / bw;
+        let sy = draw_h / bh;
+        div().relative().flex_none().w(px(draw_w)).h(px(draw_h)).children(band.tiles.iter().enumerate().map(|(i, tile)| {
+            let rect = band.rects.get(i).copied().unwrap_or_else(|| {
                 let s = tile.size(0);
-                img(tile.clone())
-                    .flex_none()
-                    .w(px(s.width.0.max(0) as f32 * scale))
-                    .h(px(s.height.0.max(0) as f32 * scale))
-            }))
+                images::TileRect { x: 0, y: 0, w: s.width.0.max(0) as u32, h: s.height.0.max(0) as u32, tex_w: s.width.0.max(0) as u32, tex_h: s.height.0.max(0) as u32 }
+            });
+            let (x0, y0, tw, th) = snap_tile_bounds(rect, sx, sy, ds);
+            img(tile.clone())
+                .object_fit(ObjectFit::Fill)
+                .absolute()
+                .left(px(x0))
+                .top(px(y0))
+                .w(px(tw))
+                .h(px(th))
         }))
     }))
 }
@@ -3714,9 +4371,10 @@ impl Render for Reader {
                 window.request_animation_frame();
             }
         }
+        let footer_ix = strip_len(&self.segments).saturating_sub(1);
         let at_end = self.mode == Mode::Vertical
             && len > 0
-            && self.strip.bounds_for_item(len).is_some_and(|b| b.bottom() <= self.strip.viewport_bounds().bottom() + px(1.));
+            && self.strip.bounds_for_item(footer_ix).is_some_and(|b| b.bottom() <= self.strip.viewport_bounds().bottom() + px(1.));
         if self.auto_scrolling && self.mode == Mode::Vertical && len > 0 {
             let paused = self.menu.is_some() || self.scrubbing || self.chrome_hover || self.ocr_open;
             if paused {
@@ -3798,15 +4456,16 @@ impl Render for Reader {
 
         // In vertical mode the reading position is the page at the top.
         if self.mode == Mode::Vertical && len > 0 {
+            self.track_strip();
             let viewport_bottom = self.strip.viewport_bounds().bottom() + px(1.);
-            let top = if at_end { len - 1 } else { self.strip.logical_scroll_top().item_ix.min(len - 1) };
+            let top = if at_end { len - 1 } else { strip_to_page_ix(&self.segments, self.strip.logical_scroll_top().item_ix).min(len - 1) };
             let mut last_on_screen = top;
             for seg in &self.segments {
                 if seg.len == 0 {
                     continue;
                 }
                 let last_ix = seg.start + seg.len - 1;
-                if self.strip.bounds_for_item(last_ix).is_some_and(|b| b.bottom() <= viewport_bottom)
+                if self.strip.bounds_for_item(self.strip_pos(last_ix)).is_some_and(|b| b.bottom() <= viewport_bottom)
                     && self.cache.read(cx).contains(&self.key(last_ix))
                 {
                     last_on_screen = last_on_screen.max(last_ix);
@@ -3816,16 +4475,18 @@ impl Render for Reader {
                 self.append_next_chapter(cx);
             }
             if top != self.page {
-                self.reading_up = top < self.page;
                 self.page = top;
                 let seg = self.segment(top);
                 if seg.chapter != self.chapter {
                     self.chapter = seg.chapter;
+                    let dropped = self.evict_old_segments(Some(window), cx);
+                    last_on_screen = last_on_screen.saturating_sub(dropped);
                     self.download_ahead(cx);
                 }
                 self.sync(Some(window), cx);
             }
-            self.mark_finished(last_on_screen, cx);
+            let clamped_last = last_on_screen.min(self.pages.len().saturating_sub(1));
+            self.mark_finished(clamped_last, cx);
         }
 
         let body: AnyElement = match self.mode {
@@ -3864,8 +4525,8 @@ impl Render for Reader {
                                     .when(gap > 0., |d| d.gap(px(gap)))
                                     .left(px(self.pan.x))
                                     .top(px(self.pan.y))
-                                    .child(picture_element(&left_pic, lw))
-                                    .child(picture_element(&right_pic, rw)),
+                                    .child(picture_element(&left_pic, lw, self.scale))
+                                    .child(picture_element(&right_pic, rw, self.scale)),
                             )
                             .into_any_element()
                     }
@@ -3880,7 +4541,7 @@ impl Render for Reader {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(div().relative().flex_none().left(px(self.pan.x)).top(px(self.pan.y)).child(picture_element(&picture, width)))
+                            .child(div().relative().flex_none().left(px(self.pan.x)).top(px(self.pan.y)).child(picture_element(&picture, width, self.scale)))
                             .into_any_element()
                     }
                     _ => {
@@ -4145,7 +4806,7 @@ impl Render for Reader {
             if let Some(ti) = target {
                 self.request_adj_preview(ti, at_start, cx);
                 let title = self.chapters.get(ti).and_then(|c| c["name"].as_str()).unwrap_or("Chapter").to_string();
-                let pic = self.adj_previews.get(&ti).and_then(|p| p.clone());
+                let pic = self.adj_previews.get(&ti).cloned();
                 let caption = if at_end { "NEXT CHAPTER" } else { "PREVIOUS CHAPTER" };
                 root = root.child(
                     div()
@@ -4175,7 +4836,7 @@ impl Render for Reader {
                                 .items_center()
                                 .justify_center()
                                 .map(|d| match pic {
-                                    Some(p) => d.child(picture_element(&p, f32::from(crate::u(34.)))),
+                                    Some(p) => d.child(picture_element(&p, f32::from(crate::u(34.)), self.scale)),
                                     None => d.child(div().font_family(crate::fonts::mono()).text_size(crate::u(9.)).text_color(rgb(theme::faint())).child("…")),
                                 }),
                         )
@@ -4268,7 +4929,8 @@ impl Render for Reader {
             Some(Menu::Layout) => !paged,
             Some(Menu::Keys) => paged,
         };
-        let root = root.when(len > 1 && slider, |r| r.child(self.scrubber(cx)));
+        let show_scrubber = len > 1 || (self.mode == Mode::Vertical && len == 1 && self.ratio(0) * self.column_width() * self.zoom > f32::from(self.viewport.height) * 1.05);
+        let root = root.when(show_scrubber && slider, |r| r.child(self.scrubber(cx)));
         let root = match self.menu {
             Some(Menu::Chapters) => root.child(self.chapter_list(cx)),
             Some(Menu::Layout) => root.child(self.layout_panel(cx)),
@@ -4625,7 +5287,7 @@ async fn load_raw_bytes(
     let path = within(timer, source.call(cx, "download", json!({ "page": page }))).await?;
     let path = PathBuf::from(path.as_str().ok_or("no file from host")?);
     if cancel.is_cancelled() {
-        let _ = std::fs::remove_file(&path);
+        cx.background_executor().spawn(async move { let _ = std::fs::remove_file(&path); }).detach();
         return Err("cancelled".into());
     }
     cx.background_executor()
@@ -4942,5 +5604,66 @@ mod tests {
         // Vertical mode leaves pan.y untouched during zoom.
         let pv = super::cursor_anchor_pan(gpui::point(10., 42.), 2.0, Some((1000., 0.)), (1000., 600.), true);
         assert!((pv.y - 42.).abs() < 0.01);
+    }
+
+    #[test]
+    fn strip_layout_maps_dividers_pages_and_footer_cleanly() {
+        let segs = [
+            super::Segment { chapter: 10, start: 0, len: 3 },
+            super::Segment { chapter: 9, start: 3, len: 2 },
+            super::Segment { chapter: 8, start: 5, len: 4 },
+        ];
+        assert_eq!(super::strip_len(&segs), 12); // 9 pages + 2 dividers + 1 footer
+        assert_eq!(super::strip_entry(&segs, 0), super::StripEntry::Page(0));
+        assert_eq!(super::strip_entry(&segs, 2), super::StripEntry::Page(2));
+        assert_eq!(super::strip_entry(&segs, 3), super::StripEntry::Divider(1));
+        assert_eq!(super::strip_entry(&segs, 4), super::StripEntry::Page(3));
+        assert_eq!(super::strip_entry(&segs, 5), super::StripEntry::Page(4));
+        assert_eq!(super::strip_entry(&segs, 6), super::StripEntry::Divider(2));
+        assert_eq!(super::strip_entry(&segs, 7), super::StripEntry::Page(5));
+        assert_eq!(super::strip_entry(&segs, 10), super::StripEntry::Page(8));
+        assert_eq!(super::strip_entry(&segs, 11), super::StripEntry::Footer);
+        assert_eq!(super::page_to_strip_ix(&segs, 0), 0);
+        assert_eq!(super::page_to_strip_ix(&segs, 3), 4);
+        assert_eq!(super::page_to_strip_ix(&segs, 8), 10);
+        assert_eq!(super::strip_to_page_ix(&segs, 3), 3);
+        assert_eq!(super::strip_to_page_ix(&segs, 6), 5);
+        assert_eq!(super::strip_to_page_ix(&segs, 11), 8);
+    }
+
+    #[test]
+    fn track_holds_bottom_on_scroll_up_and_preserves_slider_landing() {
+        let mut t = super::Track::default();
+        t.follow(5, 0., 0.25);
+        t.laid.insert(4, 1.42);
+        t.laid.insert(6, 1.42);
+        t.follow(4, 1.4, 0.25);
+        assert_eq!(t.hold(15.), 15. - 1.42);
+        assert_eq!(t.hold(1.42), 0.);
+        t.follow(6, 0., 0.25);
+        assert_eq!(t.hold(15.), 0.);
+        t.land(4, 1., 0.25, 0.5, 2.);
+        t.follow(4, 1.5, 0.25);
+        assert_eq!(t.landed, Some(0.75));
+        t.follow(3, 1., 0.25);
+        assert_eq!((t.landed, t.from_below), (None, true));
+        t.shift_front(2);
+        assert_eq!(t.top, 1);
+        assert_eq!(t.laid.get(&2), Some(&2.));
+        assert_eq!(t.laid.get(&4), Some(&1.42));
+    }
+
+    #[test]
+    fn tile_snap_and_pages_past_avoid_seams_and_track_tall_strips() {
+        let r0 = super::images::TileRect { x: 0, y: 0, w: 720, h: 1535, tex_w: 720, tex_h: 1536 };
+        let r1 = super::images::TileRect { x: 0, y: 1535, w: 720, h: 1535, tex_w: 720, tex_h: 1535 };
+        let (_, y0, _, h0) = super::snap_tile_bounds(r0, 1.25, 1.25, 1.5);
+        let (_, y1, _, _) = super::snap_tile_bounds(r1, 1.25, 1.25, 1.5);
+        assert!(y0 + h0 >= y1 + (1. / 1.5) - 1e-4, "interior seam overlaps by >= 1 device px");
+        assert!((super::pages_past(&[(-200., 1800.)], true, 800.) - (200. / 1200.)).abs() < 0.001);
+        assert!((super::pages_past(&[(-1200., 800.)], true, 800.) - 1.0).abs() < 0.001);
+        assert_eq!(super::pages_past(&[(0., 600.)], true, 800.), 1.0);
+        assert!((super::vertical_raw_ratio((1600, 800), true, false, (1280., 800.)) - 2.0).abs() < 0.001);
+        assert!((super::vertical_raw_ratio((1600, 800), false, true, (600., 1200.)) - 2.0).abs() < 0.001);
     }
 }

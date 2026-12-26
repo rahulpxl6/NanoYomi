@@ -12,10 +12,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 static CLEARING_COOKIES: AtomicBool = AtomicBool::new(false);
+static COOKIE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static CREATE_LOCK: LazyLock<Arc<async_lock::Mutex<()>>> = LazyLock::new(|| Arc::new(async_lock::Mutex::new(())));
 
 /// Serializes WebView construction so Windows `wait_with_pump` never re-enters `WEB_CONTEXT.borrow_mut()`.
@@ -27,12 +28,14 @@ pub struct ClearCookiesGuard;
 
 impl Drop for ClearCookiesGuard {
     fn drop(&mut self) {
+        COOKIE_EPOCH.fetch_add(1, Ordering::Release);
         CLEARING_COOKIES.store(false, Ordering::Release);
     }
 }
 
 /// Suppresses cookie sync-back to `HostCookieJar` until the returned guard is dropped.
 pub fn begin_cookie_clear() -> ClearCookiesGuard {
+    COOKIE_EPOCH.fetch_add(1, Ordering::Release);
     CLEARING_COOKIES.store(true, Ordering::Release);
     ClearCookiesGuard
 }
@@ -240,6 +243,74 @@ enum CookieQueueItem {
     Notify { view: i64, kind: &'static str, fields: Value },
 }
 
+enum PostCookieOp {
+    None,
+    Sync { view: i64, wv: Rc<wry::WebView>, send_closed: bool },
+    Seed { view: i64, wv: Rc<wry::WebView> },
+}
+
+fn cookies_of(views: &[(i64, Rc<wry::WebView>)]) -> Vec<(i64, String, Vec<wry::cookie::Cookie<'static>>)> {
+    views
+        .iter()
+        .filter_map(|(id, wv)| {
+            let url = wv.url().ok()?;
+            let cookies = wv.cookies_for_url(&url).ok()?;
+            Some((*id, url, cookies))
+        })
+        .collect()
+}
+
+struct PostCookieResult {
+    view: i64,
+    snap: Option<(String, Vec<wry::cookie::Cookie<'static>>)>,
+    seed: Vec<wry::cookie::Cookie<'static>>,
+    send_closed: bool,
+}
+
+fn run_post_cookie_op_unlocked(op: PostCookieOp) -> Option<PostCookieResult> {
+    match op {
+        PostCookieOp::None => None,
+        PostCookieOp::Sync { view, wv, send_closed } => {
+            if CLEARING_COOKIES.load(Ordering::Acquire) {
+                return Some(PostCookieResult { view, snap: None, seed: Vec::new(), send_closed });
+            }
+            let snap = wv.url().ok().and_then(|url| wv.cookies_for_url(&url).ok().map(|c| (url, c)));
+            Some(PostCookieResult { view, snap, seed: Vec::new(), send_closed })
+        }
+        PostCookieOp::Seed { view, wv } => {
+            let seed = wv.cookies().unwrap_or_default();
+            Some(PostCookieResult { view, snap: None, seed, send_closed: false })
+        }
+    }
+}
+
+fn apply_post_cookie_op(host: &mut WebViewHost, res: Option<PostCookieResult>) {
+    let Some(PostCookieResult { view, snap, seed, send_closed }) = res else { return };
+    for c in seed {
+        let (key, val) = cookie_key_of(&c, "");
+        host.known_cookies.insert(key, val);
+    }
+    if let Some((url, cookies)) = snap
+        && !CLEARING_COOKIES.load(Ordering::Acquire)
+    {
+        let fallback = cookie_host_from_url(&url).unwrap_or_default();
+        let fresh: Vec<String> = cookies
+            .iter()
+            .filter(|c| {
+                let (key, val) = cookie_key_of(c, &fallback);
+                host.known_cookies.insert(key, val)
+            })
+            .map(|c| c.to_string())
+            .collect();
+        if !fresh.is_empty() {
+            let _ = host.cookie_tx.unbounded_send(CookieQueueItem::Cookies(url, fresh));
+        }
+    }
+    if send_closed {
+        let _ = host.cookie_tx.unbounded_send(CookieQueueItem::Notify { view, kind: "presentClosed", fields: json!({}) });
+    }
+}
+
 #[cfg(target_os = "linux")]
 thread_local! {
     static LINUX_WEBVIEW_HOST: RefCell<Option<gpui::WeakEntity<WebViewHost>>> = const { RefCell::new(None) };
@@ -278,7 +349,14 @@ pub fn start(cx: &mut App, host: Arc<Host>) {
         let mut window: Option<WindowHandle<WebViewHost>> = None;
         while let Some(msg) = requests.next().await {
             #[cfg(target_os = "linux")]
-            let shown_done = linux_host.update(cx, |this, _| this.handle(msg, None));
+            let shown_done = {
+                let (shown_done, post) = linux_host.update(cx, |this, _| this.handle(msg, None));
+                let res = run_post_cookie_op_unlocked(post);
+                if res.is_some() {
+                    linux_host.update(cx, |this, _| apply_post_cookie_op(this, res));
+                }
+                shown_done
+            };
             #[cfg(not(target_os = "linux"))]
             let shown_done = {
                 let handle = match window {
@@ -299,7 +377,11 @@ pub fn start(cx: &mut App, host: Arc<Host>) {
                                         let this = cx.entity().downgrade();
                                         window.on_window_should_close(cx, move |_, cx| {
                                             if let Some(this) = this.upgrade() {
-                                                this.update(cx, |this: &mut WebViewHost, _| this.cancel_presented());
+                                                let post = this.update(cx, |this: &mut WebViewHost, _| this.cancel_presented());
+                                                let res = run_post_cookie_op_unlocked(post);
+                                                if res.is_some() {
+                                                    this.update(cx, |this: &mut WebViewHost, _| apply_post_cookie_op(this, res));
+                                                }
                                             }
                                             false
                                         });
@@ -335,7 +417,11 @@ pub fn start(cx: &mut App, host: Arc<Host>) {
                 } else {
                     None
                 };
-                let shown_done = handle.update(cx, |this, window, _| this.handle(msg, Some(window))).unwrap_or(false);
+                let (shown_done, post) = handle.update(cx, |this, window, _| this.handle(msg, Some(window))).unwrap_or((false, PostCookieOp::None));
+                let res = run_post_cookie_op_unlocked(post);
+                if res.is_some() {
+                    let _ = handle.update(cx, |this, _, _| apply_post_cookie_op(this, res));
+                }
                 // The view is shown inside the app's window instead of this one.
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -362,7 +448,12 @@ pub fn start(cx: &mut App, host: Arc<Host>) {
 #[cfg(not(target_os = "linux"))]
 pub fn cancel_shown(cx: &mut App) {
     let Some(window) = cx.windows().into_iter().find_map(|w| w.downcast::<WebViewHost>()) else { return };
-    let _ = window.update(cx, |this, _, _| this.cancel_presented());
+    if let Ok(post) = window.update(cx, |this, _, _| this.cancel_presented()) {
+        let res = run_post_cookie_op_unlocked(post);
+        if res.is_some() {
+            let _ = window.update(cx, |this, _, _| apply_post_cookie_op(this, res));
+        }
+    }
     crate::challenge::sync_extension(cx, None);
 }
 
@@ -528,63 +619,46 @@ impl WebViewHost {
                 if CLEARING_COOKIES.load(Ordering::Acquire) {
                     continue;
                 }
-                let Ok(fresh) = this.update(cx, |this: &mut Self, _| this.new_cookies()) else { break };
-                for (url, cookies) in fresh {
-                    if CLEARING_COOKIES.load(Ordering::Acquire) {
+                let epoch = COOKIE_EPOCH.load(Ordering::Acquire);
+                let Ok(views) = this.update(cx, |this: &mut Self, _| {
+                    this.views.iter().map(|(&id, wv)| (id, wv.clone())).collect::<Vec<_>>()
+                }) else {
+                    break;
+                };
+                // Reading WebView cookies pumps the OS event loop, so keep the GPUI app lock released.
+                let snapshots = cookies_of(&views);
+                drop(views);
+                for (view_id, url, cookies) in snapshots {
+                    if CLEARING_COOKIES.load(Ordering::Acquire) || COOKIE_EPOCH.load(Ordering::Acquire) != epoch {
                         break;
                     }
-                    let _ = tx_loop.unbounded_send(CookieQueueItem::Cookies(url, cookies));
+                    let fallback = cookie_host_from_url(&url).unwrap_or_default();
+                    let Ok(fresh) = this.update(cx, |this: &mut Self, _| {
+                        if CLEARING_COOKIES.load(Ordering::Acquire)
+                            || COOKIE_EPOCH.load(Ordering::Acquire) != epoch
+                            || !this.views.contains_key(&view_id)
+                        {
+                            return Vec::new();
+                        }
+                        cookies
+                            .into_iter()
+                            .filter(|c| {
+                                let (key, val) = cookie_key_of(c, &fallback);
+                                this.known_cookies.insert(key, val)
+                            })
+                            .map(|c| c.to_string())
+                            .collect::<Vec<_>>()
+                    }) else {
+                        return;
+                    };
+                    if !fresh.is_empty() && !CLEARING_COOKIES.load(Ordering::Acquire) && COOKIE_EPOCH.load(Ordering::Acquire) == epoch {
+                        let _ = tx_loop.unbounded_send(CookieQueueItem::Cookies(url, fresh));
+                    }
                 }
             }
         })
         .detach();
         WebViewHost { host, views: HashMap::new(), presented: None, known_cookies: CookieCache::default(), cookie_wake, cookie_tx }
-    }
-
-    fn sync_view_cookies_now(&mut self, view: i64) {
-        if CLEARING_COOKIES.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(wv) = self.views.get(&view) else { return };
-        let Ok(url) = wv.url() else { return };
-        let fallback = cookie_host_from_url(&url).unwrap_or_default();
-        let Ok(cookies) = wv.cookies_for_url(&url) else { return };
-        let fresh: Vec<String> = cookies
-            .iter()
-            .filter(|c| {
-                let (key, val) = cookie_key_of(c, &fallback);
-                self.known_cookies.insert(key, val)
-            })
-            .map(|c| c.to_string())
-            .collect();
-        if !fresh.is_empty() {
-            // Single FIFO sender guarantees cookies reach the host strictly in order before presentClosed.
-            let _ = self.cookie_tx.unbounded_send(CookieQueueItem::Cookies(url, fresh));
-        }
-    }
-
-    /// Cookies set or changed in a view since the last look, by the view's address.
-    fn new_cookies(&mut self) -> Vec<(String, Vec<String>)> {
-        if CLEARING_COOKIES.load(Ordering::Acquire) {
-            return Vec::new();
-        }
-        self.views
-            .values()
-            .filter_map(|wv| {
-                let url = wv.url().ok()?;
-                let fallback = cookie_host_from_url(&url).unwrap_or_default();
-                let cookies = wv.cookies_for_url(&url).ok()?;
-                let fresh: Vec<String> = cookies
-                    .iter()
-                    .filter(|c| {
-                        let (key, val) = cookie_key_of(c, &fallback);
-                        self.known_cookies.insert(key, val)
-                    })
-                    .map(|c| c.to_string())
-                    .collect();
-                (!fresh.is_empty()).then_some((url, fresh))
-            })
-            .collect()
     }
 
     fn event(&self, view: i64, kind: &str, mut fields: Value) {
@@ -599,13 +673,20 @@ impl WebViewHost {
         Some((id, self.views.get(&id)?.clone(), self.host.clone()))
     }
 
-    fn cancel_presented(&mut self) {
-        if let Some(view) = self.presented.take() {
-            self.sync_view_cookies_now(view);
-            // Queue presentClosed behind the cookie snapshot so the host never receives it early.
-            let _ = self.cookie_tx.unbounded_send(CookieQueueItem::Notify { view, kind: "presentClosed", fields: json!({}) });
-        }
+    fn cancel_presented(&mut self) -> PostCookieOp {
+        let post = if let Some(view) = self.presented.take() {
+            COOKIE_EPOCH.fetch_add(1, Ordering::Release);
+            if let Some(wv) = self.views.get(&view).cloned() {
+                PostCookieOp::Sync { view, wv, send_closed: true }
+            } else {
+                let _ = self.cookie_tx.unbounded_send(CookieQueueItem::Notify { view, kind: "presentClosed", fields: json!({}) });
+                PostCookieOp::None
+            }
+        } else {
+            PostCookieOp::None
+        };
         self.hide_window();
+        post
     }
 
     fn hide_window(&self) {
@@ -618,7 +699,7 @@ impl WebViewHost {
         }
     }
 
-    fn handle(&mut self, msg: Value, window: Option<&mut Window>) -> bool {
+    fn handle(&mut self, msg: Value, window: Option<&mut Window>) -> (bool, PostCookieOp) {
         debug("wv>", &msg.to_string());
         let view = msg["view"].as_i64().unwrap_or(-1);
         let s = |k: &str| msg[k].as_str().unwrap_or_default().to_string();
@@ -638,31 +719,29 @@ impl WebViewHost {
             if self.views.len() >= MAX_VIEWS {
                 tracing::warn!(target: "webviews", "refusing view {view}; {MAX_VIEWS} already open");
                 self.event(view, "gone", json!({ "crashed": false }));
-                return false;
+                return (false, PostCookieOp::None);
             }
             match self.build(view, msg["width"].as_f64().unwrap_or(411.), msg["height"].as_f64().unwrap_or(891.), window) {
                 Ok(wv) => {
-                    // Seed with canonical keys so pre-existing cookies aren't immediately echoed back.
-                    for c in wv.cookies().unwrap_or_default() {
-                        let (key, val) = cookie_key_of(&c, "");
-                        self.known_cookies.insert(key, val);
-                    }
                     if self.views.is_empty() && self.presented.is_none() {
                         native::hide_window(&wv);
                     }
-                    self.views.insert(view, Rc::new(wv));
+                    let rc = Rc::new(wv);
+                    self.views.insert(view, rc.clone());
+                    return (false, PostCookieOp::Seed { view, wv: rc });
                 }
                 Err(e) => {
                     tracing::warn!(target: "webviews", "webview {view}: {e}");
                     self.event(view, "gone", json!({ "crashed": true }));
                 }
             }
-            return false;
+            return (false, PostCookieOp::None);
         }
         if op == "cookies" {
             if CLEARING_COOKIES.load(Ordering::Acquire) {
-                return false;
+                return (false, PostCookieOp::None);
             }
+            COOKIE_EPOCH.fetch_add(1, Ordering::Release);
             // WebKit's cookie store is shared by every view, so any view will do.
             if let Some(wv) = self.views.values().next() {
                 let url = s("url");
@@ -690,37 +769,39 @@ impl WebViewHost {
                     }
                 }
             }
-            return false;
+            return (false, PostCookieOp::None);
         }
         if op == "destroy" {
-            self.sync_view_cookies_now(view);
+            COOKIE_EPOCH.fetch_add(1, Ordering::Release);
+            let removed = self.views.remove(&view);
             native::cleanup(view);
-            if let Some(wv) = self.views.get(&view) {
-                native::clear_isolated_world(wv);
-                native::stop(wv);
+            let post = if let Some(wv) = removed {
+                native::clear_isolated_world(&wv);
+                native::stop(&wv);
                 #[cfg(not(target_os = "linux"))]
                 let _ = wv.load_url("about:blank");
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(wv) = self.views.get(&view) {
-                native::close(wv);
-            }
-            self.views.remove(&view); // dropping it detaches the view, and WebKit's process exits when idle
+                #[cfg(target_os = "linux")]
+                native::close(&wv);
+                PostCookieOp::Sync { view, wv, send_closed: false }
+            } else {
+                PostCookieOp::None
+            };
             if self.presented == Some(view) {
                 self.presented = None;
                 self.hide_window();
-                return true;
+                return (true, post);
             }
-            return false;
+            return (false, post);
         }
         if op == "unpresent" {
             if self.presented != Some(view) {
-                return false;
+                return (false, PostCookieOp::None);
             }
-            self.sync_view_cookies_now(view);
+            COOKIE_EPOCH.fetch_add(1, Ordering::Release);
+            let post = self.views.get(&view).cloned().map_or(PostCookieOp::None, |wv| PostCookieOp::Sync { view, wv, send_closed: false });
             self.presented = None;
             self.hide_window();
-            return true;
+            return (true, post);
         }
         if op == "present" {
             #[cfg(not(target_os = "linux"))]
@@ -730,7 +811,7 @@ impl WebViewHost {
             }
             #[cfg(target_os = "linux")]
             {
-                let Some(wv) = self.views.get(&view) else { return false };
+                let Some(wv) = self.views.get(&view) else { return (false, PostCookieOp::None) };
                 for (id, other) in &self.views {
                     let _ = other.set_visible(*id == view);
                 }
@@ -750,7 +831,7 @@ impl WebViewHost {
                 self.presented = Some(view);
                 let _ = self.cookie_wake.unbounded_send(());
             }
-            return false;
+            return (false, PostCookieOp::None);
         }
         if op == "intercept" {
             let id = s("id");
@@ -768,7 +849,7 @@ impl WebViewHost {
                 if let Some(p) = allowed_file {
                     let _ = std::fs::remove_file(p);
                 }
-                return false;
+                return (false, PostCookieOp::None);
             };
             if msg["pass"].as_bool() == Some(true) {
                 deliver_fn(wv, "null");
@@ -782,14 +863,14 @@ impl WebViewHost {
                 });
                 let Some(path) = allowed_file else {
                     deliver_fn(wv, r#"{"error":true}"#);
-                    return false;
+                    return (false, PostCookieOp::None);
                 };
                 stream_intercept_file(wv, &id, &meta, &path);
                 let _ = std::fs::remove_file(path);
             }
-            return false;
+            return (false, PostCookieOp::None);
         }
-        let Some(wv) = self.views.get(&view) else { return false };
+        let Some(wv) = self.views.get(&view) else { return (false, PostCookieOp::None) };
         match op.as_str() {
             "settings" => {
                 native::set_user_agent(wv, &s("userAgent"));
@@ -879,7 +960,7 @@ impl WebViewHost {
             "stop" => native::stop(wv),
             _ => {}
         }
-        false
+        (false, PostCookieOp::None)
     }
 
     fn add_script(&self, wv: &wry::WebView, js: &str) {

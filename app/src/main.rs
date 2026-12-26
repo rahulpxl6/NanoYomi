@@ -19,6 +19,7 @@ mod filters;
 mod fonts;
 mod fs_util;
 mod gdrive;
+mod glide;
 mod global;
 mod history;
 mod host;
@@ -663,6 +664,27 @@ pub fn demo_mode() -> String {
     {
         String::new()
     }
+}
+
+static PENDING_IMAGE_DROPS: LazyLock<Mutex<Vec<Arc<RenderImage>>>> = LazyLock::new(Mutex::default);
+
+/// Queues GPU textures to be freed on the next UI render pass when dropped without `&mut App` (e.g. `Reader::drop`).
+pub fn queue_drop_images(images: Vec<Arc<RenderImage>>) {
+    if images.is_empty() {
+        return;
+    }
+    PENDING_IMAGE_DROPS.lock().unwrap_or_else(|e| e.into_inner()).extend(images);
+}
+
+fn drain_pending_image_drops(window: &mut Window, cx: &mut App) {
+    let batch = {
+        let mut q = PENDING_IMAGE_DROPS.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *q)
+    };
+    drop_images(cx, Some(window), batch);
 }
 
 /// Frees the GPU copies. Pass the window if you're inside one, since GPUI can't reach it while it's borrowed.
@@ -1738,6 +1760,7 @@ impl Root {
         reader.update(cx, |r, cx| {
             r.flush_session(cx);
             r.release_all(Some(window), cx);
+            r.release_previews(Some(window), cx);
             r.leave_fullscreen(window);
         });
         sync::run(self.store.clone(), cx);
@@ -1987,8 +2010,10 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         set_scale_factor(window.scale_factor());
         app_icon::drain_dropped_images(window, cx);
+        drain_pending_image_drops(window, cx);
+        let title = self.reader.as_ref().map(|(r, _)| r.read(cx).window_title());
         let page = self.page(window, cx);
-        titlebar::wrap(page, window)
+        titlebar::wrap_with_title(page, title.as_deref(), window)
     }
 }
 
@@ -2104,6 +2129,7 @@ impl Root {
             .on_mouse_move(cx.listener(|this, _, _, _| this.touch_activity()))
             .on_scroll(cx.listener(|this, _, _, _| this.touch_activity()));
         if let Some((reader, _)) = &self.reader {
+            glide::stop(); // Reader runs its own glide & zoom handling.
             return root
                 .capture_key_down(cx.listener(|this, _, _, _| this.touch_activity()))
                 .child(reader.clone())
@@ -2147,7 +2173,13 @@ impl Root {
         if panel.is_none() {
             PANEL.store(0f32.to_bits(), Ordering::Relaxed);
         }
+        let library = self.library.clone();
+        let locked = self.locked;
+        if locked || library.read(cx).dial_open(cx) {
+            glide::stop();
+        }
         root.track_focus(&self.focus)
+            .child(glide::catcher(move |cx| locked || library.read(cx).dial_open(cx)))
             .child(self.sidebar(window, cx))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 this.touch_activity();

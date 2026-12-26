@@ -941,7 +941,7 @@ impl Render for History {
                     .flex_1()
                     .min_h_0()
                     .child(list(self.list.clone(), move |ix, _, cx| this.update(cx, |this, cx| this.item(ix, cx))).size_full())
-                    .child(crate::scrollbar(self.list.clone())),
+                    .child(crate::scrollbar("history-list", self.list.clone())),
             )
     }
 }

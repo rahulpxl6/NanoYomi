@@ -1532,6 +1532,10 @@ impl Library {
         self.covers.get(&self.cache, source.map(Fetch::Cover), url.as_deref(), |l: &mut Library| &mut l.covers, cx)
     }
 
+    pub fn dial_open(&self, cx: &App) -> bool {
+        self.dial.read(cx).is_open()
+    }
+
     pub fn close_errors(&mut self, cx: &mut Context<Self>) -> bool {
         if self.smart_open {
             self.smart_open = false;
@@ -4464,7 +4468,7 @@ impl Render for Library {
             .size_full()
             .pb(u(if self.bulk_mode { 84. } else { 24. }))
             .child(list(self.list.clone(), move |ix, _window, cx| this.update(cx, |this, cx| this.item(ix, cx))).size_full())
-            .child(crate::scrollbar(self.list.clone()))
+            .child(crate::scrollbar("library-list", self.list.clone()))
             .children((!self.updates_page).then(|| self.bulk_bar(cx)).flatten())
             .children(pin_modal)
             .children(smart_modal)

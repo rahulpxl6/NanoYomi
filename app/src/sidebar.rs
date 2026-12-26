@@ -540,7 +540,7 @@ impl Root {
                             .when(!recent.is_empty(), |d| d.child(label("LAST USED")).children(recent))
                             .when(!narrow, |d| d.child(label(if pinned > 0 { "PINNED" } else { "SOURCES" })))
                             .children(source_rows))
-                        .child(crate::scrollbar(self.side_scroll.clone())),
+                        .child(crate::scrollbar("sidebar-scroll", self.side_scroll.clone())),
                 )
             })
             .child(
