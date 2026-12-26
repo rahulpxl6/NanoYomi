@@ -25,7 +25,9 @@ base64 = "0.22"
 # SyncYomi bodies are gzipped.
 flate2 = "1"
 # Same version GPUI uses, for decoding covers off the main thread.
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+# Already pulled in by `gpui`; used directly for grapheme-cluster text editing.
+unicode-segmentation = "1"
 # Already pulled in by `image`; used directly for embedded ICC -> sRGB conversion.
 moxcms = "0.8"
 jxl-oxide = { version = "0.12", features = ["image"] }

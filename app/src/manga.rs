@@ -270,7 +270,15 @@ impl MangaView {
         let groups = scanlator_counts(&chapters);
         let desc_blocks = manga["description"].as_str().filter(|t| !t.trim().is_empty()).map(crate::rich::parse).unwrap_or_default();
         let title = manga["title"].as_str().unwrap_or_default();
-        let folder = is_local.then(|| crate::downloads::series_dir(&source, title)).flatten().map(|dir| Folder { key: local_key(&dir), chapter: earliest_chapter(&chapters), dir });
+        let is_local_source = source.id == crate::local::SOURCE_ID;
+        let folder = if is_local_source {
+            let dir = std::path::PathBuf::from(manga["url"].as_str().unwrap_or_default());
+            dir.is_dir().then(|| Folder { key: local_key(&dir), chapter: earliest_chapter(&chapters), dir })
+        } else if is_local {
+            crate::downloads::series_dir(&source, title).map(|dir| Folder { key: local_key(&dir), chapter: earliest_chapter(&chapters), dir })
+        } else {
+            None
+        };
         let plain = |ph: &str, cx: &mut Context<Self>| {
             let ph = ph.to_string();
             cx.new(|cx| {
@@ -429,6 +437,11 @@ impl MangaView {
                 let _ = this.update(cx, |this, cx| {
                     this.updating = false;
                     this.chapters = Arc::new(chs);
+                    if let Some(f) = &mut this.folder
+                        && f.chapter.is_none()
+                    {
+                        f.chapter = earliest_chapter(&this.chapters);
+                    }
                     this.groups = scanlator_counts(&this.chapters);
                     this.status = "".into();
                     this.changed(cx);
@@ -539,19 +552,21 @@ impl MangaView {
     }
 
     fn open_edit_override(&mut self, cx: &mut Context<Self>) {
+        let local_info = self.folder.as_ref().and_then(|f| crate::local::read_comic_info(&f.dir));
         let ov = self.store.read(cx).override_for(&self.source.id, self.url()).cloned().unwrap_or_default();
-        self.ov_title.update(cx, |i, cx| i.set_text(ov.title, cx));
-        self.ov_author.update(cx, |i, cx| i.set_text(ov.author, cx));
-        self.ov_artist.update(cx, |i, cx| i.set_text(ov.artist, cx));
-        self.ov_genre.update(cx, |i, cx| i.set_text(ov.genre, cx));
-        self.ov_desc.update(cx, |i, cx| i.set_text(ov.description, cx));
+        let seed = |ov_val: String, xml_val: Option<&str>| {
+            if !ov_val.trim().is_empty() { ov_val } else { xml_val.unwrap_or_default().to_string() }
+        };
+        self.ov_title.update(cx, |i, cx| i.set_text(seed(ov.title, local_info.as_ref().and_then(|x| x.title.as_deref())), cx));
+        self.ov_author.update(cx, |i, cx| i.set_text(seed(ov.author, local_info.as_ref().and_then(|x| x.author.as_deref())), cx));
+        self.ov_artist.update(cx, |i, cx| i.set_text(seed(ov.artist, local_info.as_ref().and_then(|x| x.artist.as_deref())), cx));
+        self.ov_genre.update(cx, |i, cx| i.set_text(seed(ov.genre, local_info.as_ref().and_then(|x| x.genre.as_deref())), cx));
+        self.ov_desc.update(cx, |i, cx| i.set_text(seed(ov.description, local_info.as_ref().and_then(|x| x.summary.as_deref())), cx));
         self.ov_cover.update(cx, |i, cx| i.set_text(ov.cover_path, cx));
-        self.ov_status = ov.status;
+        self.ov_status = ov.status.or_else(|| local_info.as_ref().and_then(|x| x.status));
         self.ov_notes.update(cx, |i, cx| i.set_text(ov.notes, cx));
         self.ov_note.clear();
-        if let Some(folder) = &self.folder {
-            let xml_path = folder.dir.join("ComicInfo.xml");
-            let parsed = std::fs::read_to_string(&xml_path).ok().map(|x| crate::local::parse_comic_info(&x)).unwrap_or_default();
+        if let Some(parsed) = local_info {
             self.ov_year.update(cx, |i, cx| i.set_text(parsed.year.map_or_else(String::new, |v| v.to_string()), cx));
             self.ov_month.update(cx, |i, cx| i.set_text(parsed.month.map_or_else(String::new, |v| v.to_string()), cx));
             self.ov_day.update(cx, |i, cx| i.set_text(parsed.day.map_or_else(String::new, |v| v.to_string()), cx));
@@ -600,23 +615,46 @@ impl MangaView {
             let t = s.read(cx).text.trim().to_string();
             (!t.is_empty()).then_some(t)
         };
-        let opt_num = |s: &Entity<TextInput>, cx: &gpui::App| {
-            s.read(cx).text.trim().parse::<i64>().ok()
+        let parse_opt_num = |s: &Entity<TextInput>, label: &str, cx: &gpui::App| -> Result<Option<i64>, String> {
+            let raw = s.read(cx).text.trim();
+            if raw.is_empty() {
+                return Ok(None);
+            }
+            raw.parse::<i64>()
+                .map(Some)
+                .map_err(|_| format!("{label} must be a whole number."))
         };
+        let (year, month, day) = match (
+            parse_opt_num(&self.ov_year, "Year", cx),
+            parse_opt_num(&self.ov_month, "Month", cx),
+            parse_opt_num(&self.ov_day, "Day", cx),
+        ) {
+            (Ok(y), Ok(m), Ok(d)) => (y, m, d),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                self.ov_note = e;
+                return cx.notify();
+            }
+        };
+        if let Err(e) = crate::local::validate_date(year, month, day) {
+            self.ov_note = e;
+            return cx.notify();
+        }
         let info = crate::local::ComicInfo {
             title: opt_txt(&self.ov_title, cx).or_else(|| Some(self.title())),
+            chapter_title: None,
             author: opt_txt(&self.ov_author, cx),
             artist: opt_txt(&self.ov_artist, cx),
             summary: opt_txt(&self.ov_desc, cx),
             genre: opt_txt(&self.ov_genre, cx),
+            manga: None,
             status: self.ov_status,
             number: None,
             scanlator: None,
-            year: opt_num(&self.ov_year, cx),
-            month: opt_num(&self.ov_month, cx),
-            day: opt_num(&self.ov_day, cx),
+            year,
+            month,
+            day,
         };
-        self.ov_note = match crate::local::write_comic_info_xml(&dir, &info) {
+        self.ov_note = match crate::local::write_comic_info(&dir, &info) {
             Ok(p) => format!("Saved {}", p.file_name().unwrap_or_default().to_string_lossy()),
             Err(e) => format!("Couldn't save ComicInfo.xml: {e}"),
         };
@@ -2258,7 +2296,7 @@ impl MangaView {
             let key = format!("ovcover:{}", path.display());
             self.covers.get(&self.cache, Some(Fetch::File(path)), Some(&key), |m: &mut MangaView| &mut m.covers, cx)
         } else {
-            let url = self.manga["thumbnailUrl"].as_str().map(str::to_string);
+            let url = self.manga["thumbnailUrl"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
             let fetch = self.source.installed.then(|| Fetch::Cover(self.source.clone()));
             self.covers.get_or_borrow(&self.cache, fetch, url.as_deref(), self.folder.as_ref(), |m: &mut MangaView| &mut m.covers, cx)
         };
@@ -2638,10 +2676,10 @@ impl MangaView {
                             .when(self.source.installed && !self.local && self.source.id != crate::local::SOURCE_ID, |d| {
                                 d.child(crate::catalog::small_button("browser", "Browser", false).h(u(26.)).px(u(9.)).text_size(u(11.5)).on_click(cx.listener(|this, _, _, cx| this.open_in_browser(cx))))
                             })
-                            .when(self.local || !self.downloaded.is_empty(), |d| {
-                                let (src, ttl, is_local, local_path) = (self.source.clone(), self.title(), self.local, self.url().to_string());
+                            .when(self.local || self.source.id == crate::local::SOURCE_ID || !self.downloaded.is_empty(), |d| {
+                                let (src, ttl, is_local_dir, local_path) = (self.source.clone(), self.title(), self.local || self.source.id == crate::local::SOURCE_ID, self.url().to_string());
                                 d.child(crate::catalog::small_button("open-dir", "Folder", false).h(u(26.)).px(u(9.)).text_size(u(11.5)).on_click(move |_, _, _| {
-                                    let target = if is_local {
+                                    let target = if is_local_dir {
                                         let p = std::path::PathBuf::from(&local_path);
                                         if p.is_dir() { Some(p) } else { p.parent().map(|d| d.to_path_buf()) }
                                     } else {

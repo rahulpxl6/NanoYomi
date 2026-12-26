@@ -344,7 +344,14 @@ pub struct Reader {
     ocr_loading: bool,
     ocr_text: String,
     ocr_err: String,
+    ocr_warning: String,
+    ocr_used_lang: String,
     ocr_anki: Option<u64>,
+    ocr_anki_checked_at: Option<Instant>,
+    ocr_selecting: bool,
+    ocr_drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    ocr_crop: Option<[f32; 4]>,
+    ocr_input: Entity<TextInput>,
     layout_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     ocr_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -515,6 +522,14 @@ impl Reader {
         let warm_strength = ov.warm_strength.unwrap_or(prefs.reader_warm_strength);
         let downloaded = crate::downloads::downloaded(&source, manga["title"].as_str().unwrap_or_default());
         let chapter_search = cx.new(|cx| TextInput::new("Search chapters…", cx));
+        let ocr_input = cx.new(|cx| {
+            let mut t = TextInput::new("No text detected yet.", cx);
+            t.icon = false;
+            t.multiline = true;
+            t.lines_shown = 6;
+            t.read_only = true;
+            t
+        });
         cx.observe(&chapter_search, |this, input, cx| {
             let q = input.read(cx).text.trim().to_lowercase();
             if q != this.chapter_query {
@@ -561,7 +576,14 @@ impl Reader {
             ocr_loading: false,
             ocr_text: String::new(),
             ocr_err: String::new(),
+            ocr_warning: String::new(),
+            ocr_used_lang: String::new(),
             ocr_anki: None,
+            ocr_anki_checked_at: None,
+            ocr_selecting: false,
+            ocr_drag: None,
+            ocr_crop: None,
+            ocr_input,
             layout_bounds: Rc::default(),
             ocr_bounds: Rc::default(),
             bar_bounds: Rc::default(),
@@ -1204,7 +1226,8 @@ impl Reader {
     fn on_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
         crate::note_activity();
         let delta = ev.delta.pixel_delta(px(WHEEL_STEP), self.viewport);
-        if ev.modifiers.secondary(cx) {
+                        if ev.modifiers.secondary(cx) {
+            self.ocr_drag = None;
             cx.stop_propagation();
             self.set_zoom_at(self.zoom * (f32::from(delta.y) / 600.).exp(), Some(ev.position), cx);
             return;
@@ -1583,6 +1606,7 @@ impl Reader {
             self.flush_session(cx);
         }
         self.notice = None;
+        self.reset_ocr(cx);
         self.release_all(None, cx);
         self.release_previews(None, cx);
         self.chapter = index;
@@ -2039,11 +2063,65 @@ impl Reader {
         self.schedule_zoom_sharpen(cx);
     }
 
+    fn reset_ocr(&mut self, cx: &mut Context<Self>) {
+        self.ocr_open = false;
+        self.ocr_loading = false;
+        self.ocr_text.clear();
+        self.ocr_err.clear();
+        self.ocr_warning.clear();
+        self.ocr_used_lang.clear();
+        self.ocr_selecting = false;
+        self.ocr_drag = None;
+        self.ocr_crop = None;
+        self.ocr_bounds.set(None);
+        self.ocr_input.update(cx, |i, cx| i.set_text("", cx));
+    }
+
+    fn close_ocr_drawer(&mut self, cx: &mut Context<Self>) {
+        self.ocr_open = false;
+        self.ocr_selecting = false;
+        self.ocr_drag = None;
+        self.ocr_bounds.set(None);
+        cx.notify();
+    }
+
+    fn refresh_anki_async(&mut self, cx: &mut Context<Self>) {
+        let stale = self
+            .ocr_anki_checked_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+        if !stale {
+            return;
+        }
+        self.ocr_anki_checked_at = Some(Instant::now());
+        cx.spawn(async move |this, cx| {
+            let anki = cx.background_executor().spawn(async move { crate::ocr::anki_version() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.ocr_anki = anki;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ocr_page_rect(&self, cx: &App) -> Bounds<Pixels> {
+        let (vw, vh) = (f32::from(self.viewport.width), f32::from(self.viewport.height));
+        let (cw, ch) = self.current_page_bounds(cx);
+        let left = (vw - cw) * 0.5 + self.pan.x;
+        let top = (vh - ch) * 0.5 + self.pan.y;
+        Bounds::new(point(px(left), px(top)), gpui::size(px(cw.max(1.)), px(ch.max(1.))))
+    }
+
     fn run_ocr(&mut self, cx: &mut Context<Self>) {
         self.ocr_open = true;
         self.ocr_loading = true;
+        self.ocr_selecting = false;
+        self.ocr_drag = None;
         self.ocr_err.clear();
+        self.ocr_warning.clear();
         self.ocr_text.clear();
+        self.ocr_input.update(cx, |i, cx| i.set_text("", cx));
+        // Ping AnkiConnect off the OCR critical path.
+        self.refresh_anki_async(cx);
         let page_ix = self.page;
         let Some(page) = self.pages.get(page_ix).cloned() else {
             self.ocr_loading = false;
@@ -2054,6 +2132,7 @@ impl Reader {
         let source = self.source.for_chapter(&page);
         let prefs = self.store.read(cx).prefs();
         let (lang, incognito) = (prefs.ocr_lang.clone(), prefs.incognito);
+        let crop = self.ocr_crop;
         let session = page_cache::incognito_session();
         let known_dims = self.raw_sizes.get(&self.base_page_key(page_ix)).copied();
         cx.notify();
@@ -2074,24 +2153,30 @@ impl Reader {
                 }
             };
             let tall = images::is_tall_estimate(raw.len(), known_dims);
-            let text_task = images::run_job(images::Priority::PanelOcr, cancel, tall, move || {
-                let res = crate::ocr::recognize_bytes(&raw, &lang);
+            let res = images::run_job(images::Priority::PanelOcr, cancel, tall, move || {
+                let res = crate::ocr::recognize_bytes_region(&raw, &lang, crop);
                 if let Err(e) = &res && e.starts_with("Decode image failed:") {
                     page_cache::remove(&cache_key);
                 }
                 res
-            });
-            let anki_task = cx.background_executor().spawn(async move { crate::ocr::anki_version() });
-            let (res, anki) = futures::join!(text_task, anki_task);
+            })
+            .await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
                 }
                 this.ocr_loading = false;
-                this.ocr_anki = anki;
                 match res {
-                    Ok(t) if t.is_empty() => this.ocr_err = "No text detected on this page.".into(),
-                    Ok(t) => this.ocr_text = t,
+                    Ok(out) => {
+                        this.ocr_used_lang = out.used_lang;
+                        this.ocr_warning = out.warning.unwrap_or_default();
+                        if out.text.is_empty() {
+                            this.ocr_err = "No text detected in this selection.".into();
+                        } else {
+                            this.ocr_input.update(cx, |i, cx| i.set_text(out.text.clone(), cx));
+                            this.ocr_text = out.text;
+                        }
+                    }
                     Err(e) => this.ocr_err = e,
                 }
                 cx.notify();
@@ -2104,6 +2189,7 @@ impl Reader {
         if self.pages.is_empty() {
             return;
         }
+        self.ocr_crop = None;
         if self.mode == Mode::Paged && self.panel_mode {
             if let Some(boxes) = self.panel_boxes.get(&self.page)
                 && boxes.len() > 1
@@ -2241,6 +2327,8 @@ impl Reader {
             self.zoom = self.own_zoom.unwrap_or(1.);
             self.pan = point(0., 0.);
         }
+        self.ocr_selecting = false;
+        self.ocr_drag = None;
         if self.mode == Mode::Paged && !self.pages.is_empty() {
             let seg = self.segment(self.page);
             let local_page = self.page.saturating_sub(seg.start);
@@ -2248,6 +2336,9 @@ impl Reader {
             self.warming.clear();
             self.pages = self.pages.drain(seg.start..seg.start + seg.len).collect();
             self.segments = vec![Segment { chapter: seg.chapter, start: 0, len: self.pages.len() }];
+            if seg.chapter != self.chapter {
+                self.reset_ocr(cx);
+            }
             self.chapter = seg.chapter;
             self.page = local_page;
         }
@@ -3633,10 +3724,12 @@ impl Reader {
             (_, "-") => self.set_zoom(self.zoom - ZOOM_STEP, cx),
             (_, "0") => self.reset_zoom(cx),
             (_, "escape") => {
-                if self.ocr_open {
-                    self.ocr_open = false;
-                    self.ocr_bounds.set(None);
+                if self.ocr_selecting {
+                    self.ocr_selecting = false;
+                    self.ocr_drag = None;
                     cx.notify();
+                } else if self.ocr_open {
+                    self.close_ocr_drawer(cx);
                 } else if self.auto_scrolling {
                     self.auto_scrolling = false;
                     cx.notify();
@@ -3658,9 +3751,7 @@ impl Reader {
             (Mode::Paged, "p") if !ev.is_held => self.toggle_panel_mode(cx),
             (_, "t") if !ev.is_held => {
                 if self.ocr_open {
-                    self.ocr_open = false;
-                    self.ocr_bounds.set(None);
-                    cx.notify();
+                    self.close_ocr_drawer(cx);
                 } else {
                     self.run_ocr(cx);
                 }
@@ -3675,6 +3766,7 @@ impl Reader {
             (Mode::Paged, "space" | "pagedown" | "down") => self.go(1, window, cx),
             (Mode::Paged, "pageup" | "up") => self.go(-1, window, cx),
             (Mode::Paged, "home") => {
+                self.ocr_crop = None;
                 self.reading_up = false;
                 self.page = 0;
                 self.split_step = false;
@@ -3686,6 +3778,7 @@ impl Reader {
                 cx.notify();
             }
             (Mode::Paged, "end") if !self.pages.is_empty() => {
+                self.ocr_crop = None;
                 self.reading_up = false;
                 self.split_step = false;
                 self.page = if self.effective_double_page() { last_lead(self.pages.len(), self.shift_pages) } else { self.pages.len() - 1 };
@@ -4478,6 +4571,7 @@ impl Render for Reader {
                 self.page = top;
                 let seg = self.segment(top);
                 if seg.chapter != self.chapter {
+                    self.reset_ocr(cx);
                     self.chapter = seg.chapter;
                     let dropped = self.evict_old_segments(Some(window), cx);
                     last_on_screen = last_on_screen.saturating_sub(dropped);
@@ -4630,6 +4724,11 @@ impl Render for Reader {
                     && bounds.contains(&ev.position)
                 {
                     let _ = e.update(cx, |r, cx| {
+                        if r.ocr_selecting && !r.point_in_chrome(ev.position) {
+                            r.ocr_drag = Some((ev.position, ev.position));
+                            cx.notify();
+                            return;
+                        }
                         let (cw, ch) = r.current_page_bounds(cx);
                         let (vw, vh) = (f32::from(r.viewport.width), f32::from(r.viewport.height));
                         let overflows = cw > vw + 1. || (r.mode == Mode::Paged && ch > vh + 1.);
@@ -4649,6 +4748,16 @@ impl Render for Reader {
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture {
                     let _ = e.update(cx, |r, cx| {
+                        if let Some((start_pos, _)) = r.ocr_drag {
+                            if ev.pressed_button != Some(MouseButton::Left) {
+                                r.ocr_drag = None;
+                                r.ocr_selecting = false;
+                            } else {
+                                r.ocr_drag = Some((start_pos, ev.position));
+                            }
+                            cx.notify();
+                            return;
+                        }
                         let Some((start_pos, start_pan, moved)) = r.drag_pan else { return };
                         if ev.pressed_button != Some(MouseButton::Left) {
                             r.drag_pan = None;
@@ -4676,7 +4785,19 @@ impl Render for Reader {
             });
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
-                    let _ = entity.update(cx, |r, _| {
+                    let _ = entity.update(cx, |r, cx| {
+                        if let Some((p0, _)) = r.ocr_drag.take() {
+                            let page_rect = r.ocr_page_rect(cx);
+                            r.ocr_selecting = false;
+                            r.suppress_click_at = Some(Instant::now());
+                            if let Some(norm) = ocr_screen_rect_to_norm(p0, ev.position, page_rect) {
+                                r.ocr_crop = Some(norm);
+                                r.run_ocr(cx);
+                            } else {
+                                cx.notify();
+                            }
+                            return;
+                        }
                         if let Some((_, _, moved)) = r.drag_pan.take()
                             && moved
                         {
@@ -4725,7 +4846,7 @@ impl Render for Reader {
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                 crate::note_activity();
-                if ev.click_count == 2 && !this.chrome_hover && !this.point_in_chrome(ev.position) && this.menu.is_none() {
+                if ev.click_count == 2 && !this.ocr_selecting && !this.chrome_hover && !this.point_in_chrome(ev.position) && this.menu.is_none() {
                     this.drag_pan = None;
                     this.suppress_click_at = Some(Instant::now());
                     this.toggle_double_tap_zoom(ev.position, cx);
@@ -4784,7 +4905,7 @@ impl Render for Reader {
                         .w(relative(z.w))
                         .h(relative(z.h))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.should_suppress_click() {
+                            if this.ocr_selecting || this.should_suppress_click() {
                                 return;
                             }
                             match (this.mode, action) {
@@ -5107,30 +5228,63 @@ impl Render for Reader {
                                     this.toggle_menu(Menu::Layout, cx)
                                 }))
                         })
-                        .child(divider())
-                        .child(button("ocr-btn", self.ocr_open).child("OCR").on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            if this.ocr_open {
-                                this.ocr_open = false;
-                                this.ocr_bounds.set(None);
-                                cx.notify();
-                            } else {
-                                this.run_ocr(cx);
-                            }
-                        })))
+                        .when(!self.store.read(cx).prefs().reader_hidden_buttons.iter().any(|b| b == "ocr"), |d| {
+                            d.child(divider()).child(button("ocr-btn", self.ocr_open).child("OCR").on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if this.ocr_open {
+                                    this.close_ocr_drawer(cx);
+                                } else {
+                                    this.run_ocr(cx);
+                                }
+                            })))
+                        })
                         .child(divider())
                         .child(button("close", false).child("Close").on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Close)))),
                 ),
             )
+            .when_some(self.ocr_drag, |r, (p0, p1)| {
+                let left = p0.x.min(p1.x);
+                let top = p0.y.min(p1.y);
+                let w = (p1.x - p0.x).abs().max(px(1.));
+                let h = (p1.y - p0.y).abs().max(px(1.));
+                r.child(
+                    div()
+                        .absolute()
+                        .left(left)
+                        .top(top)
+                        .w(w)
+                        .h(h)
+                        .border_2()
+                        .border_color(rgb(theme::accent()))
+                        .bg(theme::with_alpha(theme::accent(), 0x26)),
+                )
+            })
             .when(self.ocr_open, |r| {
                 let text = self.ocr_text.clone();
                 let copy_text = text.clone();
                 let jisho = crate::ocr::jisho_url(&text);
                 let naver = crate::ocr::naver_url(&text);
+                let mdbg = crate::ocr::mdbg_url(&text);
                 let anki_label = match self.ocr_anki {
                     Some(v) => format!("AnkiConnect v{v} online"),
                     None => "Yomitan / AnkiConnect offline".into(),
                 };
+                let lang_badge = if self.ocr_used_lang.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", self.ocr_used_lang)
+                };
+                let can_region = self.mode == Mode::Paged
+                    && !self.showing_pair_ro(cx)
+                    && !self.crop_borders
+                    && !self.split_wide
+                    && !self.rotate_wide;
+                let region_hint = if self.mode != Mode::Paged {
+                    "Switch to Paged mode (V) to crop a region."
+                } else {
+                    "Region crop requires a single uncropped/unrotated page."
+                };
+                let has_crop = self.ocr_crop.is_some();
                 let ocr_bounds = self.ocr_bounds.clone();
                 r.child(
                     div()
@@ -5151,7 +5305,7 @@ impl Render for Reader {
                         .absolute()
                         .top(crate::u(20.))
                         .left(crate::u(20.))
-                        .w(crate::u(380.))
+                        .w(crate::u(390.))
                         .max_h(self.viewport.height * 0.65)
                         .p(crate::u(14.))
                         .rounded(crate::u(12.))
@@ -5167,31 +5321,94 @@ impl Render for Reader {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(div().font_family(crate::fonts::mono()).text_size(crate::u(11.)).text_color(rgb(theme::faint())).child("OCR & DICTIONARY LOOKUP"))
-                                .child(div().id("ocr-close").cursor_pointer().text_color(rgb(theme::muted())).hover(|s| s.text_color(rgb(theme::text()))).child("×").on_click(cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.ocr_open = false;
-                                    this.ocr_bounds.set(None);
-                                    cx.notify();
-                                }))),
+                                .gap(crate::u(8.))
+                                .child(
+                                    div()
+                                        .font_family(crate::fonts::mono())
+                                        .text_size(crate::u(11.))
+                                        .text_color(rgb(theme::faint()))
+                                        .child(format!("OCR & DICTIONARY LOOKUP{lang_badge}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("ocr-close")
+                                        .cursor_pointer()
+                                        .text_color(rgb(theme::muted()))
+                                        .hover(|s| s.text_color(rgb(theme::text())))
+                                        .child("×")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.close_ocr_drawer(cx);
+                                        })),
+                                ),
                         )
                         .child(
                             div()
-                                .id("ocr-text-scroll")
-                                .max_h(crate::u(240.))
-                                .overflow_y_scroll()
-                                .p(crate::u(8.))
-                                .rounded(crate::u(8.))
-                                .bg(rgb(theme::bg()))
-                                .text_size(crate::u(13.))
-                                .text_color(rgb(if self.ocr_err.is_empty() { theme::text() } else { theme::accent_text() }))
-                                .child(if self.ocr_loading {
-                                    "Running Windows Media OCR…".to_string()
-                                } else if !self.ocr_err.is_empty() {
-                                    self.ocr_err.clone()
-                                } else {
-                                    text.clone()
+                                .flex()
+                                .flex_wrap()
+                                .gap(crate::u(6.))
+                                .child(
+                                    crate::ui::action_button_compact(
+                                        "ocr-region",
+                                        if self.ocr_selecting { "Drag on page…" } else { "Select region" },
+                                        if self.ocr_selecting { crate::ui::ButtonTone::Primary } else { crate::ui::ButtonTone::Secondary },
+                                    )
+                                    .when(!can_region, |d| d.opacity(0.45))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !can_region {
+                                            this.ocr_err.clear();
+                                            this.ocr_warning = region_hint.into();
+                                            return cx.notify();
+                                        }
+                                        this.ocr_selecting = !this.ocr_selecting;
+                                        this.ocr_drag = None;
+                                        cx.notify();
+                                    })),
+                                )
+                                .when(has_crop, |d| {
+                                    d.child(
+                                        crate::ui::action_button_compact("ocr-clear-crop", "Full page", crate::ui::ButtonTone::Secondary).on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.ocr_crop = None;
+                                                this.run_ocr(cx);
+                                            }),
+                                        ),
+                                    )
                                 }),
+                        )
+                        .when(!self.ocr_warning.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .p(crate::u(8.))
+                                    .rounded(crate::u(8.))
+                                    .bg(theme::with_alpha(theme::accent(), 0x22))
+                                    .text_size(crate::u(11.5))
+                                    .text_color(rgb(theme::accent_text()))
+                                    .child(self.ocr_warning.clone()),
+                            )
+                        })
+                        .child(
+                            if !self.ocr_loading && self.ocr_err.is_empty() && !text.is_empty() {
+                                self.ocr_input.clone().into_any_element()
+                            } else {
+                                div()
+                                    .id("ocr-text-scroll")
+                                    .max_h(crate::u(220.))
+                                    .overflow_y_scroll()
+                                    .p(crate::u(8.))
+                                    .rounded(crate::u(8.))
+                                    .bg(rgb(theme::bg()))
+                                    .text_size(crate::u(13.))
+                                    .text_color(rgb(if self.ocr_err.is_empty() { theme::text() } else { theme::accent_text() }))
+                                    .child(if self.ocr_loading {
+                                        "Running Windows Media OCR…".to_string()
+                                    } else {
+                                        self.ocr_err.clone()
+                                    })
+                                    .into_any_element()
+                            },
                         )
                         .when(!self.ocr_loading && !text.is_empty(), |d| {
                             d.child(
@@ -5203,13 +5420,38 @@ impl Render for Reader {
                                         cx.write_clipboard(gpui::ClipboardKind::Standard, gpui::ClipboardItem::new_string(copy_text.clone()));
                                     }))
                                     .child(crate::ui::action_button_compact("ocr-jisho", "Jisho", crate::ui::ButtonTone::Secondary).on_click(move |_, _, cx| cx.open_url(&jisho)))
-                                    .child(crate::ui::action_button_compact("ocr-naver", "Naver Dict", crate::ui::ButtonTone::Secondary).on_click(move |_, _, cx| cx.open_url(&naver))),
+                                    .child(crate::ui::action_button_compact("ocr-naver", "Naver Dict", crate::ui::ButtonTone::Secondary).on_click(move |_, _, cx| cx.open_url(&naver)))
+                                    .child(crate::ui::action_button_compact("ocr-mdbg", "MDBG", crate::ui::ButtonTone::Secondary).on_click(move |_, _, cx| cx.open_url(&mdbg))),
                             )
                         })
                         .child(div().font_family(crate::fonts::mono()).text_size(crate::u(10.)).text_color(rgb(theme::faint())).child(anki_label)),
                 )
             })
     }
+}
+
+fn ocr_screen_rect_to_norm(p0: Point<Pixels>, p1: Point<Pixels>, page_rect: Bounds<Pixels>) -> Option<[f32; 4]> {
+    let pw = f32::from(page_rect.size.width);
+    let ph = f32::from(page_rect.size.height);
+    if pw < 1. || ph < 1. {
+        return None;
+    }
+    let x0 = f32::from(p0.x.min(p1.x));
+    let y0 = f32::from(p0.y.min(p1.y));
+    let x1 = f32::from(p0.x.max(p1.x));
+    let y1 = f32::from(p0.y.max(p1.y));
+    if (x1 - x0) < 8. || (y1 - y0) < 8. {
+        return None;
+    }
+    let pl = f32::from(page_rect.origin.x);
+    let pt = f32::from(page_rect.origin.y);
+    let nx0 = ((x0 - pl) / pw).clamp(0., 1.);
+    let ny0 = ((y0 - pt) / ph).clamp(0., 1.);
+    let nx1 = ((x1 - pl) / pw).clamp(0., 1.);
+    let ny1 = ((y1 - pt) / ph).clamp(0., 1.);
+    let nw = nx1 - nx0;
+    let nh = ny1 - ny0;
+    (nw > 0.01 && nh > 0.01).then_some([nx0, ny0, nw, nh])
 }
 
 fn effective_mark_read_pct(raw: u32) -> usize {
@@ -5665,5 +5907,16 @@ mod tests {
         assert_eq!(super::pages_past(&[(0., 600.)], true, 800.), 1.0);
         assert!((super::vertical_raw_ratio((1600, 800), true, false, (1280., 800.)) - 2.0).abs() < 0.001);
         assert!((super::vertical_raw_ratio((1600, 800), false, true, (600., 1200.)) - 2.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn ocr_screen_rect_maps_and_clamps_to_page_bounds() {
+        let page = gpui::Bounds::new(gpui::point(gpui::px(100.), gpui::px(50.)), gpui::size(gpui::px(400.), gpui::px(600.)));
+        assert_eq!(super::ocr_screen_rect_to_norm(gpui::point(gpui::px(100.), gpui::px(50.)), gpui::point(gpui::px(104.), gpui::px(54.)), page), None);
+        let r = super::ocr_screen_rect_to_norm(gpui::point(gpui::px(200.), gpui::px(200.)), gpui::point(gpui::px(600.), gpui::px(500.)), page).unwrap();
+        assert!((r[0] - 0.25).abs() < 0.001);
+        assert!((r[1] - 0.25).abs() < 0.001);
+        assert!((r[2] - 0.75).abs() < 0.001);
+        assert!((r[3] - 0.5).abs() < 0.001);
     }
 }

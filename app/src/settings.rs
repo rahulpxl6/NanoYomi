@@ -3032,7 +3032,7 @@ impl Settings {
                 .flex()
                 .flex_wrap()
                 .gap(u(6.))
-                .children([("bookmark", "Bookmark"), ("auto_scroll", "Auto-scroll"), ("zoom", "Zoom")].into_iter().map(|(k, lbl)| {
+                .children([("bookmark", "Bookmark"), ("auto_scroll", "Auto-scroll"), ("zoom", "Zoom"), ("ocr", "OCR")].into_iter().map(|(k, lbl)| {
                     let shown = !hidden_btns.iter().any(|b| b == k);
                     let store = self.store.clone();
                     ui::filter_chip_compact(SharedString::from(format!("rbtn-{k}")), lbl, shown).on_click(move |_, _, cx| {
@@ -3050,9 +3050,9 @@ impl Settings {
         let fullscreen = self.toggle_row("full-sw", "Fullscreen reader", "Enter fullscreen when opening a chapter and exit when closing. Press F to toggle.", prefs.reader_fullscreen, |p, v| p.reader_fullscreen = v);
         let ocr_lang_row = row(
             "OCR language (Windows Media OCR)",
-            "Language pack used when pressing T / OCR in the reader for Japanese or Korean raws.",
+            "Language pack used when pressing T / OCR in the reader for Japanese, Korean, or Chinese raws.",
             choice_group(
-                [("", "Auto"), ("ja", "Japanese"), ("ko", "Korean"), ("en-US", "English")]
+                [("", "Auto"), ("ja", "Japanese"), ("ko", "Korean"), ("zh-Hans", "Chinese (S)"), ("zh-Hant", "Chinese (T)"), ("en-US", "English")]
                     .into_iter()
                     .map(|(k, lbl)| {
                         let store = self.store.clone();

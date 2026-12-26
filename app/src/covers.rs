@@ -742,10 +742,26 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 fn file_url_to_path(raw: &str) -> PathBuf {
-    let stripped = if let Some(rest) = raw.strip_prefix("file://localhost/") {
-        format!("/{rest}")
-    } else if let Some(rest) = raw.strip_prefix("file://") {
-        rest.to_string()
+    let lower = raw.to_ascii_lowercase();
+    let stripped = if lower.starts_with("file://localhost/") {
+        format!("/{}", &raw["file://localhost/".len()..])
+    } else if lower.starts_with("file:///") {
+        let rest = &raw["file:///".len()..];
+        let trimmed = rest.trim_start_matches('/');
+        if rest.starts_with("//") {
+            format!("//{trimmed}")
+        } else {
+            format!("/{rest}")
+        }
+    } else if lower.starts_with("file://") {
+        let rest = &raw["file://".len()..];
+        let b = rest.as_bytes();
+        let is_drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+        if rest.starts_with('/') || is_drive {
+            rest.to_string()
+        } else {
+            format!("//{rest}")
+        }
     } else {
         raw.to_string()
     };
