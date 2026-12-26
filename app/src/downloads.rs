@@ -527,7 +527,8 @@ pub fn get(cx: &App) -> Entity<Downloads> {
 }
 
 pub fn dir_size(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+    let path = crate::fs_util::long_path(path);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else { return 0 };
     if meta.is_file() {
         return meta.len();
     }

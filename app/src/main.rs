@@ -2748,6 +2748,7 @@ fn main() {
                 webviews::shutdown(cx);
                 // In case Root wasn't open yet, still drain any background threads.
                 store::drain_bg();
+                page_cache::flush();
                 cache_db::checkpoint_and_close();
                 page_cache::clear_incognito();
                 discord::clear();

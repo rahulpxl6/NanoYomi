@@ -12,8 +12,14 @@ static CONN: Mutex<Option<Connection>> = Mutex::new(None);
 const VERSION: i64 = 1;
 
 pub const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS pages (id INTEGER PRIMARY KEY, size INTEGER NOT NULL, used INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS pages_used ON pages(used);
+CREATE TABLE IF NOT EXISTS pages (
+    id INTEGER NOT NULL,
+    tag BLOB NOT NULL,
+    size INTEGER NOT NULL,
+    used INTEGER NOT NULL,
+    PRIMARY KEY (id, tag)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pages_used ON pages(used, size);
 CREATE TABLE IF NOT EXISTS covers (
     id INTEGER NOT NULL,
     kind INTEGER NOT NULL,
@@ -59,6 +65,30 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
         for t in tables {
             let escaped = t.replace('"', "\"\"");
             conn.execute_batch(&format!("DROP TABLE IF EXISTS \"{escaped}\""))?;
+        }
+    }
+    // Upgrade legacy single-column `pages(id, ...)` tables without touching `covers`, `repo_exts`, or `anilist_recs`.
+    let has_pages: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pages')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_pages {
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(pages)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_tag = cols.iter().any(|col| col == "tag");
+        let has_covering_idx: bool = conn
+            .prepare("PRAGMA index_info(pages_used)")?
+            .query_map([], |r| r.get::<_, String>(2))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|col| col == "size");
+        if !has_tag {
+            conn.execute_batch("DROP TABLE pages;")?;
+        } else if !has_covering_idx {
+            conn.execute_batch("DROP INDEX IF EXISTS pages_used;")?;
         }
     }
     conn.execute_batch(SCHEMA)?;
@@ -158,7 +188,7 @@ mod tests {
             old.pragma_update(None, "user_version", 99).unwrap();
         }
         let conn = connect(&path).unwrap();
-        conn.execute("INSERT INTO pages(id, size, used) VALUES(1, 2, 3)", []).unwrap();
+        conn.execute("INSERT INTO pages(id, tag, size, used) VALUES(1, X'01', 2, 3)", []).unwrap();
         assert_eq!(conn.query_row("SELECT count(*) FROM pages", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "the old rows went with the old table");
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, VERSION);
@@ -230,7 +260,7 @@ mod tests {
         }
         std::fs::write(&path, vec![0xDEu8; 4096]).unwrap();
         let conn = open_or_reset(&path).unwrap();
-        conn.execute("INSERT INTO pages(id, size, used) VALUES(7, 10, 20)", []).unwrap();
+        conn.execute("INSERT INTO pages(id, tag, size, used) VALUES(7, X'07', 10, 20)", []).unwrap();
         drop(conn);
 
         // Hold an EXCLUSIVE lock so a second open hits SQLITE_BUSY — must NOT wipe existing data!
@@ -243,6 +273,33 @@ mod tests {
         let count: i64 = reopened.query_row("SELECT count(*) FROM pages WHERE id = 7", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 1, "transient lock error must not delete cache.db");
         drop(reopened);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn upgrades_legacy_pages_table_without_dropping_other_cache_tables() {
+        let path = std::env::temp_dir().join(format!("nano-cache-pages-v2-{}.db", std::process::id()));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE pages (id INTEGER PRIMARY KEY, size INTEGER NOT NULL, used INTEGER NOT NULL);
+                 INSERT INTO pages VALUES (1, 10, 20);
+                 CREATE TABLE anilist_recs (title_key TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);
+                 INSERT INTO anilist_recs VALUES ('k', '{}', 1);",
+            )
+            .unwrap();
+            old.pragma_update(None, "user_version", VERSION).unwrap();
+        }
+        let conn = connect(&path).unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM pages", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(conn.query_row("SELECT count(*) FROM anilist_recs WHERE title_key = 'k'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        conn.execute("INSERT INTO pages(id, tag, size, used) VALUES(1, X'AA', 10, 20)", []).unwrap();
+        drop(conn);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
