@@ -1098,7 +1098,7 @@ fn first_page_with_id(series: &Path, chapter: &str, pw: &str) -> Option<(Vec<u8>
     let file_name = |p: &Path| p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
     let dir = series.join(chapter);
     if dir.is_dir() {
-        let page = images_in(&dir)?.into_iter().filter(|p| visible(&file_name(p))).min_by(|a, b| natural(&file_name(a), &file_name(b)))?;
+        let page = images_in(&dir)?.into_iter().filter(|p| visible(&file_name(p))).min_by(|a, b| crate::chapter_num::natural_cmp_filename(&file_name(a), &file_name(b)))?;
         let bytes = read_file_capped(&page, MAX_LOCAL_PAGE_BYTES, "local chapter page").ok()?;
         return Some((bytes, None, false));
     }
@@ -1127,7 +1127,7 @@ fn read_archive_first_page(archive: &Path, pw: &str) -> Option<Vec<u8>> {
             let s = n.as_ref();
             !s.ends_with('/') && !s.ends_with('\\') && is_image(Path::new(s)) && visible(s)
         })
-        .min_by(|a, b| natural(a.as_ref(), b.as_ref()))?
+        .min_by(|a, b| crate::chapter_num::natural_cmp_filename(a.as_ref(), b.as_ref()))?
         .into_owned();
     read_zip_entry_capped(&mut zip, &name, pw)
 }

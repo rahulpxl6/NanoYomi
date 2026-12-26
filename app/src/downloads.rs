@@ -235,25 +235,13 @@ pub fn local_pages(source: &Source, title: &str, chapter: &Value) -> Option<Vec<
 
 pub fn images_in(dir: &Path) -> Option<Vec<PathBuf>> {
     let mut pages: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| is_image(p)).collect();
-    pages.sort_by(|a, b| natural(&a.to_string_lossy(), &b.to_string_lossy()));
+    pages.sort_by(|a, b| crate::chapter_num::natural_cmp_path(a, b));
     (!pages.is_empty()).then_some(pages)
 }
 
-/// Case-blind order that reads digit runs as numbers, so 2 comes before 10
+/// Natural locale-aware ordering delegated to the shared `chapter_num` collator.
 pub fn natural(a: &str, b: &str) -> std::cmp::Ordering {
-    let key = |s: &str| -> Vec<(u8, usize, Vec<u8>)> {
-        let lower = s.to_lowercase();
-        let runs = lower.as_bytes().chunk_by(|a, b| a.is_ascii_digit() && b.is_ascii_digit());
-        runs.map(|run| {
-            if !run[0].is_ascii_digit() {
-                return (run[0], 0, vec![]);
-            }
-            let digits: Vec<u8> = run.iter().copied().skip_while(|&d| d == b'0').collect();
-            (b'0', digits.len(), digits)
-        })
-        .collect()
-    };
-    key(a).cmp(&key(b)).then_with(|| a.cmp(b))
+    crate::chapter_num::natural_cmp(a, b)
 }
 
 pub fn is_image(p: &Path) -> bool {
@@ -286,7 +274,7 @@ fn extract_with_limits(archive: &Path, out: &Path, max_entry: u64, max_total: u6
             (!file.is_dir() && is_image(Path::new(name.as_ref()))).then(|| (name.into_owned(), i))
         })
         .collect();
-    entries.sort_by(|a, b| natural(&a.0, &b.0));
+    entries.sort_by(|a, b| crate::chapter_num::natural_cmp_filename(&a.0, &b.0));
     let part = out.with_extension("part");
     let _ = std::fs::remove_dir_all(&part);
     std::fs::create_dir_all(&part).ok()?;

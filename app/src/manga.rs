@@ -1298,7 +1298,7 @@ impl MangaView {
                                             if states.contains_key(url) || this.is_downloaded(i) {
                                                 return false;
                                             }
-                                            let num = crate::migrate::chapter_number(&this.visible[i])
+                                            let num = crate::chapter_num::chapter_number(&this.visible[i])
                                                 .unwrap_or((this.visible.len() - i) as f64);
                                             num >= lo && num <= hi
                                         })
@@ -1654,7 +1654,7 @@ impl MangaView {
                 let i = self.rows[r];
                 let ch = &self.visible[i];
                 let ch_url = self.url_of(i);
-                let number = self.store.read(cx).prefs().chapter_numbers.then(|| crate::migrate::chapter_number(ch)).flatten();
+                let number = self.store.read(cx).prefs().chapter_numbers.then(|| crate::chapter_num::chapter_number(ch)).flatten();
                 let name: SharedString = number.map(|n| format!("Ch. {n}"))
                     .unwrap_or_else(|| ch["name"].as_str().unwrap_or("Chapter").to_string()).into();
                 let (rel_ts, date_fmt) = {
@@ -2937,8 +2937,8 @@ impl Render for MangaView {
             let asc = self.store.read(cx).prefs().chapters_oldest_first;
             match sort_mode {
                 1 => self.rows.sort_by(|&a, &b| {
-                    let na = crate::migrate::chapter_number(&self.visible[a]).unwrap_or(-1.0);
-                    let nb = crate::migrate::chapter_number(&self.visible[b]).unwrap_or(-1.0);
+                    let na = crate::chapter_num::chapter_number(&self.visible[a]).unwrap_or(-1.0);
+                    let nb = crate::chapter_num::chapter_number(&self.visible[b]).unwrap_or(-1.0);
                     nb.total_cmp(&na).then_with(|| a.cmp(&b))
                 }),
                 2 => self.rows.sort_by(|&a, &b| {
@@ -2947,9 +2947,9 @@ impl Render for MangaView {
                     db.cmp(&da).then_with(|| a.cmp(&b))
                 }),
                 3 => self.rows.sort_by(|&a, &b| {
-                    let sa = self.visible[a]["name"].as_str().unwrap_or("").to_lowercase();
-                    let sb = self.visible[b]["name"].as_str().unwrap_or("").to_lowercase();
-                    sb.cmp(&sa)
+                    let sa = self.visible[a]["name"].as_str().unwrap_or("");
+                    let sb = self.visible[b]["name"].as_str().unwrap_or("");
+                    crate::chapter_num::natural_cmp(sb, sa)
                 }),
                 _ => {}
             }

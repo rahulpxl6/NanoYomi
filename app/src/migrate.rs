@@ -304,21 +304,12 @@ impl Migrate {
 
 /// The source's chapter number, or one read from the name when it's unset (as Mihon does).
 pub fn chapter_number(c: &Value) -> Option<f64> {
-    c["chapterNumber"].as_f64().filter(|n| *n >= 0.).or_else(|| c["name"].as_str().and_then(name_number))
+    crate::chapter_num::chapter_number(c)
 }
 
-/// Reads the number after "ch", "chapter", "ep" or "episode", or else the first number in the name.
+/// Reads the chapter number from a name string via the shared `chapter_num` parser.
 pub fn name_number(name: &str) -> Option<f64> {
-    let lower = name.to_lowercase();
-    let number_at = |s: &str| -> Option<f64> {
-        let s = s.trim_start_matches(|c: char| c == '.' || c == ':' || c == '#' || c.is_whitespace());
-        let end = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
-        s[..end].trim_end_matches('.').parse().ok()
-    };
-    ["chapter", "episode", "ch", "ep"]
-        .iter()
-        .find_map(|k| lower.find(k).and_then(|i| number_at(&lower[i + k.len()..])))
-        .or_else(|| lower.find(|c: char| c.is_ascii_digit()).and_then(|i| number_at(&lower[i..])))
+    crate::chapter_num::name_number(name)
 }
 
 /// The new chapters to mark read and to bookmark, matched by chapter number as Mihon does

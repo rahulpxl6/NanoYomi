@@ -40,42 +40,9 @@ fn is_cover_name(path: &Path) -> bool {
         && is_image(path)
 }
 
-/// Natural ASCII ordering so Chapter 2 comes before Chapter 10.
+/// Natural locale-aware ordering delegated to the shared `chapter_num` collator.
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let (mut ia, mut ib) = (a.chars().peekable(), b.chars().peekable());
-    loop {
-        match (ia.peek().copied(), ib.peek().copied()) {
-            (None, None) => return std::cmp::Ordering::Equal,
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
-            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
-                let mut na = String::new();
-                while let Some(c) = ia.peek().copied().filter(char::is_ascii_digit) {
-                    na.push(c);
-                    ia.next();
-                }
-                let mut nb = String::new();
-                while let Some(c) = ib.peek().copied().filter(char::is_ascii_digit) {
-                    nb.push(c);
-                    ib.next();
-                }
-                let va = na.trim_start_matches('0');
-                let vb = nb.trim_start_matches('0');
-                let ord = va.len().cmp(&vb.len()).then_with(|| va.cmp(vb)).then_with(|| na.len().cmp(&nb.len()));
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
-                }
-            }
-            (Some(ca), Some(cb)) => {
-                ia.next();
-                ib.next();
-                let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
-                }
-            }
-        }
-    }
+    crate::chapter_num::natural_cmp(a, b)
 }
 
 /// Extracts a single simple XML element body without adding an XML crate.
@@ -156,7 +123,7 @@ pub fn parse_comic_info(xml: &str) -> ComicInfo {
         summary: xml_tag(xml, "Summary"),
         genre: xml_tag(xml, "Genre"),
         status,
-        number: xml_tag(xml, "Number").and_then(|s| s.parse::<f64>().ok()),
+        number: xml_tag(xml, "Number").and_then(|s| crate::chapter_num::parse_decimal(&s)),
         scanlator: xml_tag(xml, "ScanInformation").or_else(|| xml_tag(xml, "Translator")),
         year: xml_tag(xml, "Year").and_then(|s| s.parse::<i64>().ok()),
         month: xml_tag(xml, "Month").and_then(|s| s.parse::<i64>().ok()),
@@ -403,6 +370,7 @@ pub fn chapters(series_dir: &Path) -> Vec<Value> {
             let number = info
                 .as_ref()
                 .and_then(|i| i.number)
+                .or_else(|| crate::chapter_num::name_number(&name))
                 .unwrap_or_else(|| (len - idx) as f64);
             let scanlator = info
                 .as_ref()
@@ -441,7 +409,7 @@ pub fn page_files(chapter_path: &Path) -> Vec<String> {
                 names.push(name.into_owned());
             }
         }
-        names.sort_by(|a, b| natural_cmp(a, b));
+        names.sort_by(|a, b| crate::chapter_num::natural_cmp_filename(a, b));
         names
     } else if chapter_path.is_dir() {
         let Ok(entries) = std::fs::read_dir(chapter_path) else { return vec![] };
@@ -456,7 +424,7 @@ pub fn page_files(chapter_path: &Path) -> Vec<String> {
                 }
             })
             .collect();
-        names.sort_by(|a, b| natural_cmp(a, b));
+        names.sort_by(|a, b| crate::chapter_num::natural_cmp_filename(a, b));
         names
     } else {
         vec![]

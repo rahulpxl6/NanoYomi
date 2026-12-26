@@ -6,6 +6,7 @@ mod browse;
 mod catalog;
 mod challenge;
 mod cache_db;
+mod chapter_num;
 mod covers;
 mod diag;
 mod dial;

@@ -634,11 +634,11 @@ impl Series {
         }
         let flags = self.read_flags(&list);
         let read: Vec<&Value> = list.iter().zip(flags).filter(|(_, r)| *r).map(|(c, _)| c).collect();
-        let highest = read.iter().filter_map(|c| crate::migrate::chapter_number(c)).fold(0., f64::max) as f32;
+        let highest = read.iter().filter_map(|c| crate::chapter_num::chapter_number(c)).fold(0., f64::max) as f32;
         match highest {
             n if n > 0. => n,
             _ if !read.is_empty() => read.len() as f32,
-            _ => self.progress.as_ref().and_then(|p| crate::migrate::name_number(&p.chapter_name)).unwrap_or(0.) as f32,
+            _ => self.progress.as_ref().and_then(|p| crate::chapter_num::name_number(&p.chapter_name)).unwrap_or(0.) as f32,
         }
     }
 
@@ -676,14 +676,12 @@ pub fn scanlator_counts(chapters: &[Value]) -> Vec<(String, usize)> {
 
 /// A chapter's number as a whole one, so it can be compared.
 pub(super) fn number_key(c: &Value) -> Option<i64> {
-    crate::migrate::chapter_number(c).map(|n| (n * 1000.).round() as i64)
+    crate::chapter_num::number_key(c)
 }
 
 /// The language in names like "[en] Group", from MangaDex.
-fn group_language(group: &str) -> Option<&str> {
-    let (tag, _) = group.strip_prefix('[')?.split_once(']')?;
-    let lang = tag.split('-').next()?;
-    ((2..=3).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_lowercase())).then_some(tag)
+fn group_language(group: &str) -> Option<String> {
+    crate::chapter_num::group_language(group)
 }
 
 /// Keep language variants and ambiguous multi-part releases independent.
@@ -694,8 +692,11 @@ pub fn duplicate_chapters(chapters: &[Value]) -> Vec<Vec<usize>> {
         if c["url"].as_str().is_none_or(str::is_empty) {
             continue;
         }
-        let Some(n) = number_key(c) else { continue };
-        groups.entry((n, group_language(scanlator(c)))).or_insert_with(Vec::new).push(i);
+        let parsed = crate::chapter_num::parse_value(c);
+        let Some(n) = parsed.number.filter(|v| v.is_finite() && *v >= 0.0 && *v < (i64::MAX as f64 / 2000.0)).map(|v| (v * 1000.0).round() as i64) else {
+            continue;
+        };
+        groups.entry((n, parsed.part, parsed.lang)).or_insert_with(Vec::new).push(i);
     }
     groups.into_values().filter(|rows| {
         if rows.len() < 2 {
@@ -723,7 +724,8 @@ pub fn default_visible(chapters: &[Value], reading: Option<&str>, marks: &std::c
 
     let mut numbers: HashMap<&str, HashSet<i64>> = HashMap::new();
     let mut read_by: HashMap<i64, Vec<&str>> = HashMap::new();
-    for c in chapters.iter().filter(|c| group_language(scanlator(c)) == group_language(main)) {
+    let main_lang = group_language(main);
+    for c in chapters.iter().filter(|c| group_language(scanlator(c)) == main_lang) {
         let Some(n) = number_key(c) else { continue };
         numbers.entry(scanlator(c)).or_default().insert(n);
         if is_read(c) {
