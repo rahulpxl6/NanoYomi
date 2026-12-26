@@ -214,6 +214,10 @@ pub fn cache_dir() -> Option<&'static Path> {
     CACHE_DIR.get().map(PathBuf::as_path)
 }
 
+fn covers_cancel_token(cache_gen: u64) -> images::CancelToken {
+    images::CancelToken::Static(&COVERS_GEN, cache_gen)
+}
+
 pub fn covers_gen() -> u64 {
     COVERS_GEN.load(Ordering::SeqCst)
 }
@@ -764,7 +768,7 @@ fn file_url_to_path(raw: &str) -> PathBuf {
 
 async fn decode_and_cache_thumb(bytes: Vec<u8>, id: u64, cache_gen: u64, target_size: (u32, u32)) -> Result<(Picture, bool), String> {
     let (tw, th) = target_size;
-    let (picture, thumb_bytes) = images::decode_cover_bytes_with(bytes, move |img| {
+    let (picture, thumb_bytes) = images::decode_cover_bytes_with_extra(bytes, covers_cancel_token(cache_gen), move |img| {
         let (encoded, thumb) = resize_thumb_and_encode(img)?;
         let display = if (tw, th) == (THUMB_DISK_W, THUMB_DISK_H) {
             thumb
@@ -795,7 +799,7 @@ async fn decode_thumb_file_hit(path: PathBuf, id: u64, kind: u8, cache_gen: u64,
         return Some(pic);
     }
     let (tw, th) = target_size;
-    let pic = images::decode_cover_bytes(bytes, images::fill(tw, th)).await.ok()?;
+    let pic = images::decode_cover_bytes_priority(bytes, covers_cancel_token(cache_gen), images::fill(tw, th)).await.ok()?;
     touch_cover_debounced(id, KIND_THUMB, len, cache_gen);
     Some(pic)
 }
@@ -812,7 +816,7 @@ async fn load_cover_for_gen(source: &Source, cx: &mut gpui::AsyncApp, url: &str,
                 } else {
                     crate::local::read_cover_bytes(Path::new(&raw_url)).ok_or_else(|| "no local cover".to_string())?
                 };
-                images::decode_cover_bytes(bytes, images::fill(target_size.0, target_size.1)).await
+                images::decode_cover_bytes_priority(bytes, covers_cancel_token(cache_gen), images::fill(target_size.0, target_size.1)).await
             })
             .await;
     }
@@ -891,7 +895,7 @@ async fn load_cover_for_gen(source: &Source, cx: &mut gpui::AsyncApp, url: &str,
             if cached_thumb.is_some() {
                 decode_and_cache_thumb(bytes, id, cache_gen, target_size).await.map(|(pic, _)| pic)
             } else {
-                images::decode_cover_bytes(bytes, images::fill(target_size.0, target_size.1)).await
+                images::decode_cover_bytes_priority(bytes, covers_cancel_token(cache_gen), images::fill(target_size.0, target_size.1)).await
             }
         })
         .await
@@ -914,7 +918,7 @@ pub async fn load_full(source: Option<&Source>, cx: &mut gpui::AsyncApp, url: &s
                 } else {
                     crate::local::read_cover_bytes(Path::new(&raw_url))?
                 };
-                images::decode_bytes(bytes, images::fit(1600, 2400)).await.ok()
+                images::decode_cover_bytes_priority(bytes, covers_cancel_token(cache_gen), images::fit(1600, 2400)).await.ok()
             })
             .await;
     }
@@ -935,7 +939,7 @@ pub async fn load_full(source: Option<&Source>, cx: &mut gpui::AsyncApp, url: &s
                     && let Ok(bytes) = read_file_capped(&p, MAX_COVER_BYTES, "full cover")
                 {
                     let len = bytes.len() as u64;
-                    if let Ok(pic) = images::decode_bytes(bytes, images::fit(1600, 2400)).await {
+                    if let Ok(pic) = images::decode_cover_bytes_priority(bytes, covers_cancel_token(cache_gen), images::fit(1600, 2400)).await {
                         touch_cover_debounced(id, KIND_FULL, len, cache_gen);
                         return Some(pic);
                     }
@@ -943,7 +947,7 @@ pub async fn load_full(source: Option<&Source>, cx: &mut gpui::AsyncApp, url: &s
                 if let Some(p) = legacy
                     && covers_gen() == cache_gen
                     && let Ok(bytes) = read_file_capped(&p, MAX_COVER_BYTES, "legacy cover")
-                    && let Ok(pic) = images::decode_bytes(bytes, images::fit(1600, 2400)).await
+                    && let Ok(pic) = images::decode_cover_bytes_priority(bytes, covers_cancel_token(cache_gen), images::fit(1600, 2400)).await
                 {
                     return Some(pic);
                 }
@@ -970,7 +974,7 @@ pub async fn load_full(source: Option<&Source>, cx: &mut gpui::AsyncApp, url: &s
                 if covers_gen() != cache_gen {
                     return None;
                 }
-                let pic = images::decode_bytes(bytes.clone(), images::fit(1600, 2400)).await.ok()?;
+                let pic = images::decode_cover_bytes_priority(bytes.clone(), covers_cancel_token(cache_gen), images::fit(1600, 2400)).await.ok()?;
                 save_full_bytes(id, &bytes, cache_gen);
                 Some(pic)
             })
@@ -987,7 +991,7 @@ pub async fn load_full(source: Option<&Source>, cx: &mut gpui::AsyncApp, url: &s
             .background_executor()
             .spawn(async move {
                 let bytes = read_file_capped(&p, MAX_COVER_BYTES, "cover thumb").ok()?;
-                images::decode_bytes(bytes, images::fit(1600, 2400)).await.ok()
+                images::decode_cover_bytes_priority(bytes, covers_cancel_token(cache_gen), images::fit(1600, 2400)).await.ok()
             })
             .await;
     }
@@ -1139,7 +1143,7 @@ async fn load_local(series: PathBuf, chapter: Option<String>, cache_gen: u64) ->
     let target_size = cover_decode_size();
     for file in cover_files(&series) {
         if let Ok(bytes) = read_file_capped(&file, MAX_COVER_BYTES, "local cover")
-            && let Ok(picture) = images::decode_cover_bytes(bytes, images::fill(target_size.0, target_size.1)).await
+            && let Ok(picture) = images::decode_cover_bytes_priority(bytes, covers_cancel_token(cache_gen), images::fill(target_size.0, target_size.1)).await
         {
             return Ok(picture);
         }
@@ -1151,7 +1155,7 @@ async fn load_local(series: PathBuf, chapter: Option<String>, cache_gen: u64) ->
     if let Some(id) = cache_id {
         if from_cache {
             let len = bytes.len() as u64;
-            if let Ok(pic) = images::decode_cover_bytes(bytes, images::fill(target_size.0, target_size.1)).await {
+            if let Ok(pic) = images::decode_cover_bytes_priority(bytes, covers_cancel_token(cache_gen), images::fill(target_size.0, target_size.1)).await {
                 touch_cover_debounced(id, KIND_THUMB, len, cache_gen);
                 return Ok(pic);
             }
@@ -1174,7 +1178,7 @@ async fn load_local(series: PathBuf, chapter: Option<String>, cache_gen: u64) ->
         }
         decode_and_cache_thumb(bytes, id, cache_gen, target_size).await.map(|(pic, _)| pic)
     } else {
-        images::decode_cover_bytes(bytes, images::fill(target_size.0, target_size.1)).await
+        images::decode_cover_bytes_priority(bytes, covers_cancel_token(cache_gen), images::fill(target_size.0, target_size.1)).await
     }
 }
 
@@ -1216,7 +1220,7 @@ async fn fetch(how: Fetch, cx: &mut gpui::AsyncApp, url: &str, cache_gen: u64) -
             cx.background_executor()
                 .spawn(async move {
                     let bytes = read_file_capped(&path, MAX_COVER_BYTES, "override cover")?;
-                    images::decode_cover_bytes(bytes, images::fill(size.0, size.1)).await
+                    images::decode_cover_bytes_priority(bytes, covers_cancel_token(cache_gen), images::fill(size.0, size.1)).await
                 })
                 .await
         }
@@ -1225,7 +1229,7 @@ async fn fetch(how: Fetch, cx: &mut gpui::AsyncApp, url: &str, cache_gen: u64) -
             let size = tracker_thumb_size();
             cx.background_executor()
                 .spawn(async move {
-                    images::decode_cover_bytes(crate::extensions::fetch_icon(&url)?, images::fill(size.0, size.1)).await
+                    images::decode_cover_bytes_priority(crate::extensions::fetch_icon(&url)?, covers_cancel_token(cache_gen), images::fill(size.0, size.1)).await
                 })
                 .await
         }
@@ -1234,7 +1238,7 @@ async fn fetch(how: Fetch, cx: &mut gpui::AsyncApp, url: &str, cache_gen: u64) -
             let size = icon_decode_size();
             cx.background_executor()
                 .spawn(async move {
-                    images::decode_cover_bytes(crate::extensions::fetch_icon(&url)?, images::fill(size.0, size.1)).await
+                    images::decode_cover_bytes_priority(crate::extensions::fetch_icon(&url)?, covers_cancel_token(cache_gen), images::fill(size.0, size.1)).await
                 })
                 .await
         }
@@ -1347,7 +1351,7 @@ impl Covers {
         if self.cache_gen != covers_gen() {
             return None;
         }
-        cache.read(cx).peek(url).and_then(|p| p.first().cloned())
+        cache.read(cx).peek_cover(url).and_then(|p| p.first().cloned())
     }
 
     /// The cover if it's decoded, otherwise starts (or joins a global in-flight) load and redraws when it's in.
@@ -1362,18 +1366,19 @@ impl Covers {
         let cur_gen = self.sync_gen();
         let url = url?;
         let is_icon = matches!(how, Some(Fetch::Icon));
+        let now = now_ms().max(0) as u64;
         if is_icon {
-            if let Some(picture) = cache.read(cx).get_icon(url) {
-                return picture.first().cloned();
-            }
-        } else {
-            let now = now_ms().max(0) as u64;
-            if let Some((picture, stale)) = cache.read(cx).peek_stale(url, now, MEM_TOUCH_COOLDOWN_MS) {
+            if let Some((picture, stale)) = cache.read(cx).peek_icon_stale(url, now, MEM_TOUCH_COOLDOWN_MS) {
                 if stale {
-                    cache.update(cx, |c, _| c.touch(url, now));
+                    cache.update(cx, |c, _| c.touch_icon(url, now));
                 }
                 return picture.first().cloned();
             }
+        } else if let Some((picture, stale)) = cache.read(cx).peek_cover_stale(url, now, MEM_TOUCH_COOLDOWN_MS) {
+            if stale {
+                cache.update(cx, |c, _| c.touch_cover(url, now));
+            }
+            return picture.first().cloned();
         }
 
         let offline = how.is_none();
@@ -1454,13 +1459,9 @@ impl Covers {
                         covers.missing.remove(&url_owned);
                         let now = now_ms().max(0) as u64;
                         let evicted: Vec<Arc<RenderImage>> = if is_icon {
-                            cache
-                                .update(cx, |c, _| c.insert_icon(url_owned, picture))
-                                .into_iter()
-                                .flat_map(|p| p.to_vec())
-                                .collect()
+                            cache.update(cx, |c, _| c.insert_icon_at(url_owned, picture, now))
                         } else {
-                            cache.update(cx, |c, _| c.insert_at(url_owned, picture, now))
+                            cache.update(cx, |c, _| c.insert_cover_at(url_owned, picture, now))
                         };
                         drop_images(cx, None, evicted);
                     }

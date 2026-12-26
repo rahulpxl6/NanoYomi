@@ -135,6 +135,12 @@ pub struct Reader {
     panel_boxes: HashMap<usize, Vec<[f32; 4]>>,
     /// Raw encoded page bytes kept briefly for current-chapter OCR and panel detection.
     raw_pages: HashMap<usize, Arc<Vec<u8>>>,
+    /// Header-probed source `(w, h)` keyed by page key, used to budget in-flight prefetches.
+    raw_sizes: HashMap<String, (u32, u32)>,
+    /// True while the user is actively moving backward/up through pages.
+    reading_up: bool,
+    /// Shared cancel counter mirrored from `generation` so queued decodes skip instantly when stale.
+    cancel_gen: Arc<std::sync::atomic::AtomicU64>,
     /// On-device Windows Media OCR & Yomitan lookup drawer.
     ocr_open: bool,
     ocr_loading: bool,
@@ -223,6 +229,7 @@ impl EventEmitter<ReaderEvent> for Reader {}
 
 impl Drop for Reader {
     fn drop(&mut self) {
+        self.cancel_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         page_cache::clear_incognito();
         crate::discord::clear();
     }
@@ -319,6 +326,9 @@ impl Reader {
             panel_idx: 0,
             panel_boxes: HashMap::new(),
             raw_pages: HashMap::new(),
+            raw_sizes: HashMap::new(),
+            reading_up: false,
+            cancel_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ocr_open: false,
             ocr_loading: false,
             ocr_text: String::new(),
@@ -448,7 +458,7 @@ impl Reader {
                     if !this.pages.is_empty() {
                         this.stale = (0..this.pages.len()).collect();
                         this.inflight.clear();
-                        this.generation += 1;
+                        this.bump_generation();
                         this.sync(None, cx);
                     }
                 }
@@ -525,6 +535,24 @@ impl Reader {
             });
         })
         .detach();
+    }
+
+    fn bump_generation(&mut self) -> u64 {
+        self.generation += 1;
+        self.cancel_gen.store(self.generation, std::sync::atomic::Ordering::Relaxed);
+        self.generation
+    }
+
+    fn cancel_token(&self, generation: u64) -> images::CancelToken {
+        images::CancelToken::Shared(self.cancel_gen.clone(), generation)
+    }
+
+    fn next_up(&self) -> usize {
+        if self.reading_up && self.page > 0 {
+            self.page - 1
+        } else {
+            self.page + 1
+        }
     }
 
     fn key(&self, i: usize) -> String {
@@ -640,7 +668,7 @@ impl Reader {
         if self.mode == Mode::Vertical {
             self.release_all(Some(window), cx);
             self.inflight.clear();
-            self.generation += 1;
+            self.bump_generation();
             self.strip.remeasure();
             self.sync(Some(window), cx);
         }
@@ -654,7 +682,7 @@ impl Reader {
         if images::Filter::from_pref(&old) != images::Filter::from_pref(tint) && !self.pages.is_empty() {
             self.release_all(Some(window), cx);
             self.inflight.clear();
-            self.generation += 1;
+            self.bump_generation();
             self.sync(Some(window), cx);
         }
         cx.notify();
@@ -709,7 +737,7 @@ impl Reader {
         if !self.pages.is_empty() {
             self.release_all(Some(window), cx);
             self.inflight.clear();
-            self.generation += 1;
+            self.bump_generation();
             self.sync(Some(window), cx);
         }
         cx.notify();
@@ -722,7 +750,7 @@ impl Reader {
         if !self.pages.is_empty() {
             self.release_all(Some(window), cx);
             self.inflight.clear();
-            self.generation += 1;
+            self.bump_generation();
             if self.mode == Mode::Vertical {
                 self.strip.remeasure();
             }
@@ -737,7 +765,7 @@ impl Reader {
         if !self.pages.is_empty() {
             self.release_all(Some(window), cx);
             self.inflight.clear();
-            self.generation += 1;
+            self.bump_generation();
             if self.mode == Mode::Vertical {
                 self.strip.remeasure();
             }
@@ -793,7 +821,7 @@ impl Reader {
         if self.mode == Mode::Vertical {
             self.release_all(Some(window), cx);
             self.inflight.clear();
-            self.generation += 1;
+            self.bump_generation();
             self.strip.remeasure();
             self.sync(Some(window), cx);
         }
@@ -834,10 +862,13 @@ impl Reader {
         self.next_loading = false;
         self.next_failed = None;
         self.next_empty = false;
+        self.raw_sizes.clear();
+        self.panel_boxes.clear();
+        self.reading_up = false;
         self.stale.clear();
         self.inflight.clear();
         self.loading.clear();
-        self.generation += 1;
+        self.bump_generation();
         self.glide = 0.;
         self.strip.reset(0);
         self.status = "Loading chapter…".into();
@@ -1137,6 +1168,7 @@ impl Reader {
         } else if next as usize >= self.pages.len() {
             self.next_chapter(cx);
         } else {
+            self.reading_up = delta < 0;
             self.page = next as usize;
             self.split_step = false;
             self.status = "Loading page…".into();
@@ -1163,16 +1195,21 @@ impl Reader {
         }
         let Some(raw) = self.raw_pages.get(&page_ix).cloned() else { return };
         let rtl = self.rtl;
+        let generation = self.generation;
+        let cancel = self.cancel_token(generation);
+        let tall = images::is_tall_estimate(raw.len(), self.raw_sizes.get(&self.key(page_ix)).copied());
         cx.spawn(async move |this, cx| {
-            let boxes = cx
-                .background_executor()
-                .spawn(async move {
-                    image::load_from_memory(&raw)
-                        .map(|img| images::detect_panels(&img, rtl))
-                        .unwrap_or_else(|_| vec![[0., 0., 1., 1.]])
-                })
-                .await;
+            let boxes = images::run_job(images::Priority::PanelOcr, cancel, tall, move || {
+                Ok(images::open_image(&raw)
+                    .map(|img| images::detect_panels(&img, rtl))
+                    .unwrap_or_else(|_| vec![[0., 0., 1., 1.]]))
+            })
+            .await;
+            let Ok(boxes) = boxes else { return };
             let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
                 this.panel_boxes.insert(page_ix, boxes);
                 if this.panel_mode && this.page == page_ix {
                     this.apply_active_panel_frame();
@@ -1210,16 +1247,19 @@ impl Reader {
             return cx.notify();
         };
         cx.notify();
+        let generation = self.generation;
+        let cancel = self.cancel_token(generation);
+        let tall = images::is_tall_estimate(raw.len(), self.raw_sizes.get(&self.key(page_ix)).copied());
         cx.spawn(async move |this, cx| {
-            let (res, anki) = cx
-                .background_executor()
-                .spawn(async move {
-                    let text = crate::ocr::recognize_bytes(&raw, &lang);
-                    let anki = crate::ocr::anki_version();
-                    (text, anki)
-                })
-                .await;
+            let text_task = images::run_job(images::Priority::PanelOcr, cancel, tall, move || {
+                crate::ocr::recognize_bytes(&raw, &lang)
+            });
+            let anki_task = cx.background_executor().spawn(async move { crate::ocr::anki_version() });
+            let (res, anki) = futures::join!(text_task, anki_task);
             let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
                 this.ocr_loading = false;
                 this.ocr_anki = anki;
                 match res {
@@ -1256,6 +1296,7 @@ impl Reader {
             return;
         }
         if delta > 0 {
+            self.reading_up = false;
             let step = if self.showing_pair(cx) { 2 } else { 1 };
             let next = self.page + step;
             if next >= self.pages.len() {
@@ -1267,6 +1308,7 @@ impl Reader {
                 cx.notify();
             }
         } else if delta < 0 {
+            self.reading_up = true;
             if self.page == 0 {
                 if let Some(i) = self.adjacent(self.chapter, false, cx) {
                     self.open_chapter(i, usize::MAX, cx);
@@ -1352,7 +1394,7 @@ impl Reader {
         self.stale.clear();
         self.inflight.clear();
         self.loading.clear();
-        self.generation += 1;
+        self.bump_generation();
         self.glide = 0.;
         if !self.pages.is_empty() {
             self.strip.reset(self.pages.len() + 1);
@@ -1393,10 +1435,32 @@ impl Reader {
         let (behind, ahead) = self.window_for(preload);
         let lo = self.page.saturating_sub(behind);
         let hi = (self.page + ahead).min(len - 1);
+        let next_up = self.next_up().min(len - 1);
+        let max_size = self.decode_pixel_budget();
         while self.inflight.len() < PARALLEL {
-            // Only the page on screen is fetched twice, so pages pushing each other out can't loop forever
+            // Only the page on screen is fetched twice, so pages pushing each other out can't loop forever.
             let skip = |i: usize| self.failed.contains(&i) || self.inflight.contains(&i) || (i != self.page && self.fetched.contains(&i));
-            let Some(i) = next_fetch(self.cache.read(cx), self.page, lo..=hi, |i| self.key(i), |i| !skip(i), &self.stale) else { break };
+            let cache = self.cache.read(cx);
+            let mut active_sizes: Vec<Option<usize>> = (lo..=hi)
+                .filter(|&i| (!self.stale.contains(&i) && cache.contains(&self.key(i))) || self.inflight.contains(&i))
+                .map(|i| self.decoded_bytes_for(cache, i, max_size))
+                .collect();
+            let budget = cache.budget();
+            let Some(i) = next_fetch(
+                self.page,
+                next_up,
+                lo..=hi,
+                |i| !skip(i) && (self.stale.contains(&i) || !cache.contains(&self.key(i))),
+                |i| {
+                    let est = self.decoded_bytes_for(cache, i, max_size);
+                    active_sizes.push(est);
+                    let fits = all_fit(&active_sizes, budget);
+                    active_sizes.pop();
+                    fits
+                },
+            ) else {
+                break;
+            };
             self.inflight.insert(i);
             self.fetched.insert(i);
             self.warmed.insert(i);
@@ -1552,6 +1616,25 @@ impl Reader {
         }
     }
 
+    fn decode_pixel_budget(&self) -> (f32, f32) {
+        let scale = self.scale * self.decoded_zoom;
+        match self.mode {
+            Mode::Paged => (f32::from(self.viewport.width) * scale, f32::from(self.viewport.height) * scale),
+            Mode::Vertical => (self.column_width() * scale, f32::INFINITY),
+        }
+    }
+
+    fn decoded_bytes_for(&self, cache: &ImageCache, i: usize, (max_w, max_h): (f32, f32)) -> Option<usize> {
+        let key = self.key(i);
+        if let Some(bytes) = cache.bytes_of(&key) {
+            return Some(bytes);
+        }
+        let &(w, h) = self.raw_sizes.get(&key)?;
+        let (wf, hf) = (w as f32, h as f32);
+        let scale = (max_w / wf.max(1.)).min(max_h / hf.max(1.)).min(1.);
+        Some((wf * hf * scale * scale * 4.) as usize)
+    }
+
     fn fetch_page(&mut self, i: usize, cache_only: bool, cx: &mut Context<Self>) {
         let page = self.pages[i].clone();
         let source = self.source.for_chapter(&page);
@@ -1562,6 +1645,16 @@ impl Reader {
             Mode::Vertical => (self.column_width() * self.scale * self.decoded_zoom, 0.),
         };
         let generation = self.generation;
+        let cancel = self.cancel_token(generation);
+        let pair_on = self.showing_pair(cx);
+        let priority = if i == self.page || (pair_on && i == self.page + 1) {
+            images::Priority::Current
+        } else if i == self.next_up() || (pair_on && i == self.page + 2) {
+            images::Priority::Adjacent
+        } else {
+            images::Priority::Preload
+        };
+        let tile_cap = images::max_tile_dim();
         let slot = Arc::new(AtomicU8::new(NO_PROGRESS));
         if !cache_only { self.loading.insert(i, slot.clone()); }
         let split_tall = self.store.read(cx).prefs().split_tall;
@@ -1576,7 +1669,7 @@ impl Reader {
         let rotate_wide = self.rotate_wide && !dbl && !self.split_wide;
         let session = page_cache::incognito_session();
         cx.spawn(async move |this, cx| {
-            type PageLoadResult = Result<Option<(Picture, Arc<Vec<u8>>)>, String>;
+            type PageLoadResult = Result<Option<(Picture, Arc<Vec<u8>>, Option<(u32, u32)>)>, String>;
             let result: PageLoadResult = async {
                 let cache_key = page.to_string();
                 let k = cache_key.clone();
@@ -1616,18 +1709,36 @@ impl Reader {
                 };
                 if cache_only { return Ok(None) }
                 let raw_keep = Arc::new(bytes.clone());
-                cx.background_executor()
-                    .spawn(async move {
-                        let result = match mode {
-                            Mode::Paged => images::decode_bytes(bytes, images::fit_transformed_ex(w as u32, h as u32, filter, crop, split_half, rotate_wide)).await,
-                            Mode::Vertical => images::decode_bytes(bytes, images::fit_width_transformed_ex(w as u32, filter, crop, split_tall, v_split_wide, v_rtl, rotate_wide)).await,
-                        };
-                        if result.is_err() {
-                            page_cache::remove(&cache_key); // an error page, not an image
-                        }
-                        result.map(|pic| Some((pic, raw_keep)))
-                    })
-                    .await
+                let dims = cx.background_executor().spawn({
+                    let probe = raw_keep.clone();
+                    async move { images::image_dimensions(&probe) }
+                }).await;
+                let res = match mode {
+                    Mode::Paged => {
+                        images::decode_bytes_with_priority_and_dims(
+                            bytes,
+                            dims,
+                            priority,
+                            cancel,
+                            images::fit_transformed_tiled(w.max(1.) as u32, h.max(1.) as u32, filter, crop, split_half, rotate_wide),
+                        )
+                        .await
+                    }
+                    Mode::Vertical => {
+                        images::decode_bytes_with_priority_and_dims(
+                            bytes,
+                            dims,
+                            priority,
+                            cancel,
+                            images::fit_width_tiled(w.max(1.) as u32, filter, crop, split_tall, v_split_wide, v_rtl, rotate_wide, tile_cap),
+                        )
+                        .await
+                    }
+                };
+                if let Err(e) = &res && e != "cancelled" && e != "decode queue busy" {
+                    page_cache::remove(&cache_key); // an error page, not an image
+                }
+                res.map(|pic| Some((pic, raw_keep, dims)))
             }
             .await;
             if crate::demo().is_some() {
@@ -1644,8 +1755,17 @@ impl Reader {
                 }
                 let (behind, ahead) = this.window_for(this.store.read(cx).prefs().reader_preload);
                 match result {
-                    Ok(Some((picture, raw_keep))) if i + behind >= this.page && i <= this.page + ahead => {
+                    Ok(Some((picture, raw_keep, dims))) if i + behind >= this.page && i <= this.page + ahead => {
                         this.stale.remove(&i);
+                        if let Some(d) = dims {
+                            this.raw_sizes.insert(key.clone(), d);
+                            if this.raw_sizes.len() > 256 {
+                                let lo = this.page.saturating_sub(behind.max(16));
+                                let hi = (this.page + ahead.max(32)).min(this.pages.len().saturating_sub(1));
+                                let keep_keys: HashSet<String> = (lo..=hi).map(|idx| this.key(idx)).collect();
+                                this.raw_sizes.retain(|k, _| keep_keys.contains(k));
+                            }
+                        }
                         this.raw_pages.insert(i, raw_keep);
                         this.raw_pages.retain(|&idx, _| idx + behind >= this.page && idx <= this.page + ahead);
                         let evicted = this.cache.update(cx, |c, _| c.insert(key, picture));
@@ -1702,7 +1822,7 @@ impl Reader {
         if self.inflight.len() >= PARALLEL {
             self.inflight.clear();
             self.fetched.clear();
-            self.generation += 1;
+            self.bump_generation();
         }
         self.status = "Loading page…".into();
         self.load_next(cx);
@@ -1726,6 +1846,7 @@ impl Reader {
         let incognito = self.store.read(cx).prefs().incognito;
         let session = page_cache::incognito_session();
         let cur_gen = self.generation;
+        let cancel = self.cancel_token(cur_gen);
         cx.spawn(async move |this, cx| {
             let pages: Result<Vec<Value>, String> = if source.id == crate::local::SOURCE_ID {
                 let path = PathBuf::from(chapter["url"].as_str().unwrap_or_default());
@@ -1781,7 +1902,11 @@ impl Reader {
                         }
                     };
                     match bytes {
-                        Some(b) => cx.background_executor().spawn(async move { images::decode_cover_bytes(b, images::fit(160, 220)).await.ok() }).await,
+                        Some(b) => images::decode_bytes_with_priority_and_dims(b, None, images::Priority::Preload, cancel, move |img| {
+                            let frames = images::fit(160, 220)(img);
+                            let bands = frames.into_iter().map(|f| images::tile_band(f, images::max_tile_dim(), images::max_tile_dim())).collect();
+                            images::PictureData::from_bands(bands)
+                        }).await.ok(),
                         None => None,
                     }
                 }
@@ -1842,6 +1967,7 @@ impl Reader {
         if i == self.page {
             return;
         }
+        self.reading_up = i < self.page;
         match self.mode {
             Mode::Paged => {
                 self.page = i;
@@ -2473,23 +2599,27 @@ impl Reader {
             (Mode::Paged, "space" | "pagedown" | "down") => self.go(1, window, cx),
             (Mode::Paged, "pageup" | "up") => self.go(-1, window, cx),
             (Mode::Paged, "home") => {
+                self.reading_up = false;
                 self.page = 0;
                 self.pan = point(0., 0.);
                 self.sync(Some(window), cx);
                 cx.notify();
             }
             (Mode::Paged, "end") if !self.pages.is_empty() => {
+                self.reading_up = false;
                 self.page = if self.effective_double_page() { last_lead(self.pages.len(), self.shift_pages) } else { self.pages.len() - 1 };
                 self.pan = point(0., 0.);
                 self.sync(Some(window), cx);
                 cx.notify();
             }
             (Mode::Vertical, "home") => {
+                self.reading_up = false;
                 self.strip.scroll_to_reveal_item(0);
                 self.page = 0;
                 cx.notify();
             }
             (Mode::Vertical, "end") if !self.pages.is_empty() => {
+                self.reading_up = false;
                 let last = self.pages.len() - 1;
                 self.strip.scroll_to_reveal_item(last);
                 self.page = last;
@@ -2884,23 +3014,35 @@ fn clamp_pan(pan: f32, content: f32, view: f32) -> f32 {
     pan.clamp(-room, room)
 }
 
-/// The next page to fetch, the one on screen first and then ahead before behind
+/// The next page to fetch: current page first, then `next_up` (direction-aware), then ahead/behind
+/// while estimated decoded sizes (including in-flight pages) fit within `budget`.
 fn next_fetch(
-    cache: &ImageCache,
     page: usize,
+    next_up: usize,
     window: RangeInclusive<usize>,
-    key: impl Fn(usize) -> String,
-    allowed: impl Fn(usize) -> bool,
-    stale: &HashSet<usize>,
+    wanted: impl Fn(usize) -> bool,
+    mut fits: impl FnMut(usize) -> bool,
 ) -> Option<usize> {
-    let held: Vec<usize> = window.clone().filter_map(|i| cache.bytes_of(&key(i))).collect();
-    // Preloading into a full cache would push out other pages of this window
-    let full = held.iter().sum::<usize>() + held.iter().max().copied().unwrap_or(0) > cache.budget();
-    std::iter::once(page)
-        .chain(page + 1..=*window.end())
-        .chain(*window.start()..page)
-        .filter(|&i| !full || i == page || i == page + 1)
-        .find(|&i| allowed(i) && (stale.contains(&i) || !cache.contains(&key(i))))
+    let mut order = Vec::with_capacity(window.end().saturating_sub(*window.start()) + 1);
+    order.push(page);
+    if next_up != page && window.contains(&next_up) {
+        order.push(next_up);
+    }
+    if next_up < page {
+        order.extend((*window.start()..page).rev());
+        order.extend(page + 1..=*window.end());
+    } else {
+        order.extend(page + 1..=*window.end());
+        order.extend((*window.start()..page).rev());
+    }
+    order.into_iter().find(|&i| wanted(i) && (i == page || i == next_up || fits(i)))
+}
+
+/// An unknown size counts as the biggest known one (so unknown tall strips don't overcommit RAM).
+fn all_fit(sizes: &[Option<usize>], budget: usize) -> bool {
+    let biggest = sizes.iter().flatten().max().copied().unwrap_or(0);
+    let total = sizes.iter().fold(0usize, |acc, s| acc.saturating_add(s.unwrap_or(biggest)));
+    total <= budget
 }
 
 /// One choice in the layout panel.
@@ -3044,9 +3186,18 @@ fn fit_pair((lw, lh): (u32, u32), (rw, rh): (u32, u32), gap: f32, viewport: Size
 
 /// Sizes every tile explicitly. GPUI's own aspect ratio let tall pages run past the window.
 fn picture_element(picture: &Picture, width: f32) -> impl IntoElement {
-    div().flex().flex_col().children(picture.iter().map(|tile| {
-        let s = tile.size(0);
-        img(tile.clone()).w(px(width)).h(px(width * s.height.0 as f32 / s.width.0.max(1) as f32))
+    div().flex().flex_col().children(picture.bands.iter().map(|band| {
+        let cols = band.cols.max(1);
+        let scale = width / band.width.max(1) as f32;
+        div().flex().flex_col().children(band.tiles.chunks(cols).map(|row| {
+            div().flex().flex_row().children(row.iter().map(|tile| {
+                let s = tile.size(0);
+                img(tile.clone())
+                    .flex_none()
+                    .w(px(s.width.0.max(0) as f32 * scale))
+                    .h(px(s.height.0.max(0) as f32 * scale))
+            }))
+        }))
     }))
 }
 
@@ -3096,7 +3247,7 @@ impl Render for Reader {
             if len > 0 {
                 self.release_all(Some(window), cx);
                 self.inflight.clear();
-                self.generation += 1;
+                self.bump_generation();
                 self.sync(Some(window), cx);
             }
         }
@@ -3136,6 +3287,7 @@ impl Render for Reader {
                 self.append_next_chapter(cx);
             }
             if top != self.page {
+                self.reading_up = top < self.page;
                 self.page = top;
                 let seg = self.segment(top);
                 if seg.chapter != self.chapter {
@@ -3896,17 +4048,30 @@ mod tests {
 
     #[test]
     fn preloading_stops_when_the_window_does_not_fit_the_cache() {
-        let picture = || std::sync::Arc::new(vec![std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(10, 10))]))]);
-        // Room for five of the eight pages in the window
-        let mut cache = crate::images::ImageCache::new(5 * 400);
-        let (key, none) = (|i: usize| i.to_string(), std::collections::HashSet::new());
-        let mut loads = 0;
-        while let Some(i) = super::next_fetch(&cache, 2, 0..=7, key, |_| true, &none) {
-            cache.insert(key(i), picture());
-            loads += 1;
-            assert!(loads <= 5, "page {i} pushed another page of the window out");
+        let mut held = Vec::<usize>::new();
+        while let Some(i) = super::next_fetch(2, 3, 0..=7, |i| !held.contains(&i), |_| {
+            super::all_fit(&vec![Some(400); held.len() + 1], 5 * 400)
+        }) {
+            held.push(i);
         }
-        assert!((2..=6).all(|i| cache.contains(&key(i))));
+        assert_eq!(held, vec![2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn direction_aware_prefetch_prioritizes_previous_page_and_counts_unknown_sizes() {
+        let mut held = Vec::<usize>::new();
+        while let Some(i) = super::next_fetch(3, 2, 0..=7, |i| !held.contains(&i), |_| {
+            super::all_fit(&vec![Some(400); held.len() + 1], 2 * 400)
+        }) {
+            held.push(i);
+        }
+        assert_eq!(held, vec![3, 2]);
+        let mb = 1 << 20;
+        let tall = Some(46 * mb);
+        assert!(super::all_fit(&[tall, tall], 128 * mb));
+        assert!(!super::all_fit(&[tall, tall, tall], 128 * mb));
+        assert!(!super::all_fit(&[tall, None, None], 128 * mb), "unknown sizes count as largest known");
+        assert!(super::all_fit(&[None, None, None], 128 * mb));
     }
 
     #[test]

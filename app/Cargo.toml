@@ -26,6 +26,8 @@ base64 = "0.22"
 flate2 = "1"
 # Same version GPUI uses, for decoding covers off the main thread.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+# Already pulled in by `image`; used directly for embedded ICC -> sRGB conversion.
+moxcms = "0.8"
 jxl-oxide = { version = "0.12", features = ["image"] }
 semver = "1"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }

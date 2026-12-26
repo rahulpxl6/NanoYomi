@@ -842,7 +842,7 @@ pub(crate) fn apply_network_prefs(host: &Arc<Host>, prefs: &store::Prefs, cx: &m
 impl Root {
     fn new(host: Arc<Host>, data_dir: PathBuf, store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
         note_activity();
-        let cache = cx.new(|_| ImageCache::new(images::BUDGET_BYTES));
+        let cache = cx.new(|_| ImageCache::default_pools());
         let store = cx.new(|_| store);
         sync::run(store.clone(), cx);
         set_zoom(store.read(cx).zoom());

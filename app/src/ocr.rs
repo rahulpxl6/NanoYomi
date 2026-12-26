@@ -34,7 +34,7 @@ pub fn recognize_bytes(bytes: &[u8], lang_tag: &str) -> Result<String, String> {
         use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
         use windows::core::HSTRING;
 
-        let img = image::load_from_memory(bytes).map_err(|e| format!("Decode image failed: {e}"))?;
+        let img = crate::images::open_image(bytes).map_err(|e| format!("Decode image failed: {e}"))?;
         let mut png = std::io::Cursor::new(Vec::new());
         img.write_to(&mut png, image::ImageFormat::Png).map_err(|e| format!("PNG convert failed: {e}"))?;
         let png_bytes = png.into_inner();
