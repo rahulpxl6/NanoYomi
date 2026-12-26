@@ -702,6 +702,14 @@ impl TextInput {
         cx.notify();
     }
 
+    pub fn set_secret(&mut self, secret: bool) {
+        self.secret = secret;
+        if secret {
+            self.undo.clear();
+            self.redo.clear();
+        }
+    }
+
     pub fn is_composing(&self) -> bool {
         valid_range(&self.text, &self.marked_range).is_some()
     }

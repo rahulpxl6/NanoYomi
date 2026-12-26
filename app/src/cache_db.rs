@@ -78,10 +78,11 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
             .query_map([], |r| r.get::<_, String>(1))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let has_tag = cols.iter().any(|col| col == "tag");
-        let idx_cols: Vec<(i64, String)> = conn
+        let mut idx_cols: Vec<(i64, String)> = conn
             .prepare("PRAGMA index_info(pages_used)")?
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        idx_cols.sort_by_key(|(seqno, _)| *seqno);
         let has_covering_idx = idx_cols.len() == 2
             && idx_cols[0].0 == 0 && idx_cols[0].1 == "used"
             && idx_cols[1].0 == 1 && idx_cols[1].1 == "size";
@@ -98,10 +99,11 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
         |r| r.get(0),
     )?;
     if has_covers {
-        let covers_idx_cols: Vec<(i64, String)> = conn
+        let mut covers_idx_cols: Vec<(i64, String)> = conn
             .prepare("PRAGMA index_info(covers_kind_used)")?
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        covers_idx_cols.sort_by_key(|(seqno, _)| *seqno);
         let covers_covering = covers_idx_cols.len() == 3
             && covers_idx_cols[0].0 == 0 && covers_idx_cols[0].1 == "kind"
             && covers_idx_cols[1].0 == 1 && covers_idx_cols[1].1 == "used"

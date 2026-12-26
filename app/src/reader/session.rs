@@ -694,6 +694,7 @@ impl Reader {
         }
         self.ocr_selecting = false;
         self.ocr_drag = None;
+        self.ocr_crop = None;
         if self.mode == Mode::Paged && !self.pages.is_empty() {
             let seg = self.segment(self.page);
             let local_page = self.page.saturating_sub(seg.start);

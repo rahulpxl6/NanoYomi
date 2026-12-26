@@ -2502,7 +2502,7 @@ impl Root {
                                                     )
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.lock_pin.update(cx, |i, cx| {
-                                                            i.secret = !i.secret;
+                                                            i.set_secret(!i.secret);
                                                             cx.notify();
                                                         });
                                                     })),

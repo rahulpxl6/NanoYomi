@@ -270,14 +270,15 @@ pub fn clear_cache() {
         TOUCHED_DB.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let _ = crate::cache_db::with(|c| c.execute("DELETE FROM covers", []));
         CACHE_DIR.get().and_then(|dir| {
-            if !dir.exists() {
+            let lp = crate::fs_util::long_path(dir);
+            if !lp.exists() {
                 return None;
             }
             let trash_dir = dir.with_file_name(format!(".kuroyomi-covers-trash-{}-{}", std::process::id(), now_ms()));
-            if std::fs::rename(dir, &trash_dir).is_ok() {
+            if std::fs::rename(&lp, crate::fs_util::long_path(&trash_dir)).is_ok() {
                 Some(trash_dir)
             } else {
-                let _ = std::fs::remove_dir_all(dir);
+                let _ = std::fs::remove_dir_all(&lp);
                 None
             }
         })
@@ -581,7 +582,9 @@ fn delete_evicted_rows(conn: &Connection, removed: &[(i64, u8, i64)]) -> rusqlit
 fn evict_covers_global(dir: &Path) {
     let _evict = EVICT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let expected_gen = covers_gen();
-    let _gen_guard = CACHE_GEN_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    // Hold write guard so concurrent `save_thumb_bytes`/`save_full_bytes` cannot write a fresh file
+    // between row deletion and `unlink_candidates`.
+    let _gen_guard = CACHE_GEN_LOCK.write().unwrap_or_else(|e| e.into_inner());
     if covers_gen() != expected_gen {
         return;
     }
@@ -894,11 +897,7 @@ fn file_url_to_path(raw: &str) -> PathBuf {
     }
     let no_qf = stripped.split(['?', '#']).next().unwrap_or(&stripped);
     if no_qf.len() != stripped.len() {
-        let dec_qf = candidate(&percent_decode(no_qf));
-        if dec_qf.exists() {
-            return dec_qf;
-        }
-        return dec_qf;
+        return candidate(&percent_decode(no_qf));
     }
     decoded_full
 }
@@ -1216,11 +1215,10 @@ fn archive_fingerprint(path: &Path, len: u64) -> Option<String> {
     if len > FINGERPRINT_SLICE as u64 {
         let tail_start = len.saturating_sub(FINGERPRINT_SLICE as u64).max(FINGERPRINT_SLICE as u64);
         let tail_len = (len - tail_start) as usize;
-        if file.seek(SeekFrom::Start(tail_start)).is_ok() {
-            let mut tail = vec![0u8; tail_len];
-            let tn = read_up_to(&mut file, &mut tail).ok()?;
-            h = fnv_update(h, &tail[..tn]);
-        }
+        file.seek(SeekFrom::Start(tail_start)).ok()?;
+        let mut tail = vec![0u8; tail_len];
+        let tn = read_up_to(&mut file, &mut tail).ok()?;
+        h = fnv_update(h, &tail[..tn]);
     }
     Some(format!("{len:x}:{h:016x}"))
 }
@@ -1716,11 +1714,11 @@ pub fn cover_with_downloads(image: Option<Arc<RenderImage>>, title: &str, w: f32
         .bg(rgb(theme::surface()))
         .map(|d| match image {
             Some(image) => d.child(img(image).size_full().object_fit(ObjectFit::Cover)),
-            None => d.flex().items_end().p_3().child(
+            None => d.flex().items_end().map(|d| if w < 64. { d.p_1() } else { d.p_3() }).child(
                 div()
                     .font_family(crate::fonts::display())
                     .font_weight(FontWeight::EXTRA_BOLD)
-                    .text_size(u((w / 8.).clamp(14., 26.)))
+                    .text_size(u((w / 8.).clamp(8., 26.)))
                     .line_height(relative(1.))
                     .text_color(rgb(theme::text()))
                     .line_clamp(4)

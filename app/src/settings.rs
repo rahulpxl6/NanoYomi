@@ -3586,7 +3586,7 @@ impl Settings {
             .child(gpui::svg().path(if hidden { "icons/eye.svg" } else { "icons/eye-off.svg" }).size(u(16.)).text_color(rgb(theme::muted())))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.sync_key.update(cx, |i, cx| {
-                    i.secret = !i.secret;
+                    i.set_secret(!i.secret);
                     cx.notify();
                 })
             }));

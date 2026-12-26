@@ -1108,9 +1108,7 @@ impl Render for Reader {
                         })
                         .child(button("next-ch", false).text_color(rgb(theme::text())).child("›").when(!has_next, |d| d.opacity(0.35)).on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            if this.chapter > 0 {
-                                this.next_chapter(cx)
-                            }
+                            this.next_chapter(cx);
                         })))
                         .when(!self.store.read(cx).prefs().reader_hidden_buttons.iter().any(|b| b == "bookmark"), |d| {
                             d.child(

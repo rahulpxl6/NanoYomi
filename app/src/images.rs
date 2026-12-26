@@ -274,6 +274,17 @@ impl LruPool {
     }
 
     fn insert_at(&mut self, key: String, picture: Picture, now_ms: u64) -> Vec<Arc<RenderImage>> {
+        // Re-inserting the exact same `Picture` Arc (e.g. multiple views joining one global in-flight cover)
+        // must never emit it for `drop_images`, which would free its live GPU texture.
+        if let Some(&existing_idx) = self.index.get(&key)
+            && let Some(existing) = self.nodes[existing_idx].as_mut()
+            && Arc::ptr_eq(&existing.picture, &picture)
+        {
+            self.tick = self.tick.wrapping_add(1);
+            existing.last_touch_ms = now_ms;
+            self.move_to_front(existing_idx);
+            return Vec::new();
+        }
         let mut evicted: Vec<Arc<RenderImage>> = self.remove(&key).into_iter().flat_map(|p| p.to_vec()).collect();
         self.tick = self.tick.wrapping_add(1);
         let bytes = picture.byte_len();
@@ -969,11 +980,30 @@ fn open(bytes: &[u8]) -> Result<DynamicImage, String> {
     Ok(img)
 }
 
+fn avif_has_avis_brand(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let end = if box_len == 0 {
+        bytes.len()
+    } else if box_len < 16 {
+        return false;
+    } else {
+        box_len.min(bytes.len())
+    };
+    // Check major brand at 8..12, skip minor_version at 12..16, then check 4-byte compatible brands.
+    if &bytes[8..12] == b"avis" {
+        return true;
+    }
+    bytes[16..end].as_chunks::<4>().0.iter().any(|b| b == b"avis")
+}
+
 fn avif(bytes: &[u8]) -> Result<DynamicImage, String> {
     let (pre_w, pre_h) = avif_ispe_dimensions(bytes).ok_or_else(|| "not an image (AVIF missing ispe bounds)".to_string())?;
     check_dimensions(pre_w, pre_h)?;
-    // Reject AVIF sequences or crafted files where raw bytes contain `avis` container brand / huge grid hints.
-    if bytes.len() >= 12 && (&bytes[8..12] == b"avis") {
+    // Reject AVIF sequences whether `avis` is the major brand or a compatible brand in `ftyp`.
+    if avif_has_avis_brand(bytes) {
         return Err("unsupported animated AVIF sequence".into());
     }
     use avif_decode::{Decoder, Image};
@@ -1187,7 +1217,7 @@ fn resample_linear_8bit(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u
 pub fn downscale_linear(img: DynamicImage, dst_w: u32, dst_h: u32) -> DynamicImage {
     let (sw, sh) = (img.width(), img.height());
     let (dw, dh) = (dst_w.max(1), dst_h.max(1));
-    if sw == dw && sh == dh {
+    if sw == 0 || sh == 0 || (sw == dw && sh == dh) {
         return img;
     }
     if dw > sw || dh > sh {
@@ -1782,6 +1812,24 @@ mod tests {
         let old = c.insert("a".into(), solid(20, 20));
         assert_eq!(old.len(), 1);
         assert_eq!(c.used_bytes(), 20 * 20 * 4);
+
+        // Re-inserting the exact same Picture Arc must not emit live tiles for drop_images.
+        let shared = solid(12, 12);
+        assert!(c.insert("same".into(), shared.clone()).is_empty());
+        assert!(c.insert("same".into(), shared).is_empty());
+        assert!(c.contains("same"));
+    }
+
+    #[test]
+    fn avif_sequence_brand_detection_checks_major_and_compatible_brands() {
+        let mut ftyp = Vec::new();
+        ftyp.extend_from_slice(&24u32.to_be_bytes());
+        ftyp.extend_from_slice(b"ftypmif1");
+        ftyp.extend_from_slice(&0u32.to_be_bytes());
+        ftyp.extend_from_slice(b"avifavis");
+        assert!(avif_has_avis_brand(&ftyp));
+        ftyp[20..24].copy_from_slice(b"miaf");
+        assert!(!avif_has_avis_brand(&ftyp));
     }
 
     #[test]

@@ -159,8 +159,8 @@ fn cache_key_path(path: &Path) -> PathBuf {
 fn next_temp_path(base: &Path, suffix: &str) -> PathBuf {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let name = base.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
-    base.with_file_name(format!(".{name}.{pid}.{seq}.{suffix}.tmp"))
+    // Keep temp filenames short regardless of archive name length so NTFS 255-char components never overflow.
+    base.with_file_name(format!(".kuroyomi.{pid}.{seq}.{suffix}.tmp"))
 }
 
 static ZIP_CACHE: LazyLock<Mutex<ZipCacheState>> = LazyLock::new(|| {
@@ -908,14 +908,14 @@ pub fn merge_comic_info_xml(existing_xml: Option<&str>, info: &ComicInfo) -> Str
         // Migrate legacy KuroYomi status text out of `<Manga>`.
         doc.set_tag("Manga", None);
     }
-    let prefixed_status_tag = doc.children.iter().find_map(|c| {
+    let status_tag = if doc.get_tag("PublishingStatusTachiyomi").is_some() {
+        "PublishingStatusTachiyomi".to_string()
+    } else if let Some(existing) = doc.children.iter().find_map(|c| {
         c.tag.as_deref().filter(|t| {
-            t.eq_ignore_ascii_case("PublishingStatusTachiyomi")
-                || t.rsplit_once(':')
-                    .is_some_and(|(_, local)| local.eq_ignore_ascii_case("PublishingStatusTachiyomi"))
+            t.rsplit_once(':')
+                .is_some_and(|(_, local)| local.eq_ignore_ascii_case("PublishingStatusTachiyomi"))
         })
-    }).map(str::to_string);
-    let status_tag = if let Some(existing) = prefixed_status_tag.as_deref() {
+    }) {
         existing.to_string()
     } else if doc.get_tag("Status").is_some() {
         "Status".to_string()
@@ -1056,7 +1056,7 @@ pub fn write_archive_comic_info(archive_path: &Path, info: &ComicInfo) -> Result
             let is_xml = !archive_entry_is_hidden(ename.as_ref())
                 && archive_entry_basename(ename.as_ref()).is_some_and(|f| f.eq_ignore_ascii_case("ComicInfo.xml"));
             if is_xml {
-                if entry.encrypted() {
+                if ename.as_ref() == xml_target_name && entry.encrypted() {
                     was_encrypted = true;
                 }
                 continue;
@@ -1817,6 +1817,15 @@ mod tests {
         // Unknown status code must not erase existing tag.
         let preserved = merge_comic_info_xml(Some(&xml), &ComicInfo { status: Some(99), ..Default::default() });
         assert_eq!(parse_comic_info(&preserved).status, Some(4));
+
+        // Unprefixed PublishingStatusTachiyomi takes precedence over prefixed copies on both read and write.
+        let dual_status = "<ComicInfo><ty:PublishingStatusTachiyomi>Hiatus</ty:PublishingStatusTachiyomi><PublishingStatusTachiyomi>Ongoing</PublishingStatusTachiyomi></ComicInfo>";
+        let updated_dual = merge_comic_info_xml(Some(dual_status), &ComicInfo { status: Some(2), ..Default::default() });
+        assert_eq!(parse_comic_info(&updated_dual).status, Some(2));
+
+        // Very long archive names still produce short temp filenames within NTFS 255-char component limits.
+        let long_tmp = next_temp_path(Path::new(&format!("C:/tmp/{}.cbz", "a".repeat(240))), "cbz");
+        assert!(long_tmp.file_name().unwrap().to_string_lossy().len() < 64);
 
         // Truncated or orphan tags fail parsing safely so write guards abort instead of silently dropping tails.
         assert!(parse_xml_doc("<ComicInfo><Title>A</Title><Broken").is_none());

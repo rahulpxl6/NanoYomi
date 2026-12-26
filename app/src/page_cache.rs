@@ -282,8 +282,11 @@ pub fn clear_incognito() {
     let mut state = INCOGNITO_STATE.lock().unwrap_or_else(|e| e.into_inner());
     state.entries.clear();
     state.used = 0;
-    if let Some(dir) = INCOGNITO_DIR.get() {
-        let _ = std::fs::remove_dir_all(long_path(dir));
+    if let Some(dir) = INCOGNITO_DIR.get()
+        && let Err(e) = std::fs::remove_dir_all(long_path(dir))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(target: "page_cache", "failed to clear incognito cache dir: {e}");
     }
 }
 
@@ -428,6 +431,9 @@ fn put_incognito_in(
 ) -> Option<PathBuf> {
     let target = path_for_key(dir, id, &tag);
     let src_size = std::fs::metadata(long_path(&downloaded)).map_or(0, |m| m.len());
+    if src_size > MAX_PAGE_BYTES {
+        return None;
+    }
     if move_file_atomic(&downloaded, &target).is_err() {
         return None;
     }
@@ -595,6 +601,9 @@ pub fn put(key: &str, downloaded: PathBuf) -> PathBuf {
     let inserted = {
         let _cache = CACHE_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let src_size = std::fs::metadata(long_path(&downloaded)).map_or(0, |m| m.len());
+        if src_size > MAX_PAGE_BYTES {
+            return downloaded;
+        }
         if move_file_atomic(&downloaded, &target).is_err() {
             return downloaded;
         }
@@ -928,6 +937,13 @@ mod tests {
         assert!(path_for_key(&dir, 4, &tag_byte(4)).exists());
         assert!(!path_for_key(&dir, 1, &tag_byte(1)).exists());
         assert!(!path_for_key(&dir, 3, &tag_byte(3)).exists());
+        assert_eq!(state.used, 300);
+
+        // Files larger than MAX_PAGE_BYTES are rejected so reads never enter a perpetual miss loop.
+        let huge = dir.join("huge.bin");
+        std::fs::File::create(&huge).unwrap().set_len(MAX_PAGE_BYTES + 1).unwrap();
+        assert!(put_incognito_in(&mut state, &dir, 5, tag_byte(5), huge.clone(), 200).is_none());
+        assert!(huge.exists());
         assert_eq!(state.used, 300);
         let _ = std::fs::remove_dir_all(dir);
     }

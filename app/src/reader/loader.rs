@@ -444,7 +444,7 @@ impl Reader {
                         .await
                     }
                 };
-                if let Err(e) = &res && e != "cancelled" && e != "decode queue busy" {
+                if let Err(e) = &res && !matches!(e.as_str(), "cancelled" | "decode queue busy" | "decode worker failed") {
                     // Only reached after page bytes were loaded; safe to evict corrupt cached entries.
                     page_cache::remove(&cache_key);
                 }

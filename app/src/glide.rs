@@ -20,7 +20,10 @@ struct Glide {
 
 /// Turning the wheel back drops what was left so direction changes feel immediate.
 pub(crate) fn add(left: f32, by: f32) -> f32 {
-    if left * by < 0. { by } else { left + by }
+    if !by.is_finite() {
+        return if left.is_finite() { left } else { 0. };
+    }
+    if !left.is_finite() || left * by < 0. { by } else { left + by }
 }
 
 impl Glide {
@@ -40,9 +43,12 @@ impl Glide {
             return None;
         }
         let share = 1. - (-dt / SETTLE).exp();
-        let part = |left: f32| if left.abs() < 0.5 { left } else { left * share };
+        let part = |left: f32| if !left.is_finite() { 0. } else if left.abs() < 0.5 { left } else { left * share };
         let step = point(part(self.left.x), part(self.left.y));
-        self.left = point(self.left.x - step.x, self.left.y - step.y);
+        self.left = point(
+            if self.left.x.is_finite() { self.left.x - step.x } else { 0. },
+            if self.left.y.is_finite() { self.left.y - step.y } else { 0. },
+        );
         Some(point(px(step.x), px(step.y)))
     }
 }
@@ -156,5 +162,9 @@ mod tests {
         assert_eq!(add(-80., 30.), 30.);
         assert_eq!(add(-80., -30.), -110.);
         assert_eq!(add(0., 25.), 25.);
+        assert_eq!(add(10., f32::NAN), 10.);
+        assert_eq!(add(f32::INFINITY, 5.), 5.);
+        g.push(point(f32::NAN, f32::NEG_INFINITY));
+        assert!(g.left.y.is_finite());
     }
 }

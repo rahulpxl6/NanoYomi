@@ -268,6 +268,9 @@ impl Reader {
         } else if next as usize >= self.pages.len() {
             self.next_chapter(cx);
         } else {
+            self.ocr_selecting = false;
+            self.ocr_drag = None;
+            self.ocr_crop = None;
             self.reading_up = delta < 0;
             self.page = next as usize;
             self.split_step = false;
@@ -387,6 +390,9 @@ impl Reader {
                 if i == self.page {
                     return;
                 }
+                self.ocr_selecting = false;
+                self.ocr_drag = None;
+                self.ocr_crop = None;
                 self.reading_up = i < self.page;
                 self.page = i;
                 self.split_step = false;
