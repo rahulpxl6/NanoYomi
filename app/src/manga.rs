@@ -99,6 +99,7 @@ pub struct MangaView {
     folder: Option<Folder>,
     zoom: Option<Zoom>,
     zoom_gen: u64,
+    cover_rev: u64,
     /// Where the small cover is on screen.
     thumb_at: std::rc::Rc<std::cell::Cell<Bounds<gpui::Pixels>>>,
     pub manga: Value,
@@ -342,6 +343,7 @@ impl MangaView {
             adaptive_tint: None,
             zoom: None,
             zoom_gen: 0,
+            cover_rev: 0,
             thumb_at: Default::default(),
             manga,
             chapters,
@@ -597,6 +599,10 @@ impl MangaView {
                 if let Some(dir) = this.folder.as_ref().map(|f| f.dir.clone()) {
                     match crate::local::save_custom_cover(&dir, &path) {
                         Ok(dest) => {
+                            this.cover_rev = this.cover_rev.wrapping_add(1);
+                            if let Some(f) = &mut this.folder {
+                                f.key = local_key(&dir);
+                            }
                             this.ov_cover.update(cx, |i, cx| i.set_text(dest.to_string_lossy().into_owned(), cx));
                             this.ov_note = format!("Saved local cover as {}", dest.file_name().unwrap_or_default().to_string_lossy());
                         }
@@ -675,6 +681,7 @@ impl MangaView {
         ov.notes = self.ov_notes.read(cx).text.trim().to_string();
         let (src, url) = (self.source.id.clone(), self.url().to_string());
         self.store.update(cx, |s, cx| s.set_override(&src, &url, ov, cx));
+        self.cover_rev = self.cover_rev.wrapping_add(1);
         self.edit_open = false;
         self.confirm_action = None;
         cx.notify();
@@ -2312,7 +2319,7 @@ impl MangaView {
             .then(|| std::path::PathBuf::from(ov.cover_path.trim()))
             .filter(|p| p.is_file());
         let cover = if let Some(path) = custom_cover {
-            let key = format!("ovcover:{}", path.display());
+            let key = format!("ovcover:{}:{}", path.display(), self.cover_rev);
             self.covers.get(&self.cache, Some(Fetch::File(path)), Some(&key), |m: &mut MangaView| &mut m.covers, cx)
         } else {
             let url = self.manga["thumbnailUrl"].as_str().filter(|s| !s.is_empty()).map(str::to_string);

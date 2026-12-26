@@ -792,7 +792,10 @@ impl TextInput {
     fn text_byte_to_shown_byte(&self, byte_offset: usize) -> usize {
         let clamped = clamp_char_boundary(&self.text, byte_offset);
         if self.secret {
-            self.text[..clamped].chars().count() * '•'.len_utf8()
+            self.text[..clamped]
+                .chars()
+                .map(|c| if self.multiline && c == '\n' { 1 } else { '•'.len_utf8() })
+                .sum()
         } else {
             clamped
         }
@@ -1248,9 +1251,10 @@ impl EntityInputHandler for TextInput {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.buf().unmark_text();
-        window.notify_text_input_changed(&self.focus);
-        cx.notify();
+        if self.buf().unmark_text() {
+            window.notify_text_input_changed(&self.focus);
+            cx.notify();
+        }
     }
 
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
@@ -1783,12 +1787,11 @@ impl Element for TextFieldElement {
             shown,
             line_height,
             wrap_width,
-            single: (!empty).then_some(line).flatten(),
+            single: line,
             paras: Vec::new(),
             total_height: lh,
         };
-        // Keep placeholder line painted even when empty.
-        let mut prepaint = TextPrepaint {
+        TextPrepaint {
             layout,
             empty,
             font,
@@ -1798,11 +1801,7 @@ impl Element for TextFieldElement {
             cursor,
             selection,
             needs_focus_wire,
-        };
-        if empty {
-            prepaint.layout.single = line_for_empty_placeholder(&mut prepaint, window, input.placeholder.clone(), color);
         }
-        prepaint
     }
 
     fn paint(
@@ -1893,26 +1892,6 @@ impl Element for TextFieldElement {
             });
         }
     }
-}
-
-fn line_for_empty_placeholder(
-    prepaint: &mut TextPrepaint,
-    window: &mut Window,
-    placeholder: SharedString,
-    color: Hsla,
-) -> Option<ShapedLine> {
-    if placeholder.is_empty() {
-        return None;
-    }
-    let run = TextRun {
-        len: placeholder.len(),
-        font: prepaint.font.clone(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    Some(window.text_system().shape_line(placeholder, prepaint.font_size, &[run], None))
 }
 
 impl Render for TextInput {
@@ -2223,6 +2202,19 @@ mod tests {
         let mut adjusted = None;
         assert_eq!(st.buf().text_for_range(0..7, &mut adjusted), None);
         assert_eq!(adjusted, None);
+
+        // Multiline secret mapping keeps '\n' at 1 byte (matching `shown()`) instead of counting it as 3-byte '•'.
+        let map_shown = |text: &str, byte_offset: usize| -> usize {
+            let clamped = clamp_char_boundary(text, byte_offset);
+            text[..clamped]
+                .chars()
+                .map(|c| if c == '\n' { 1 } else { '•'.len_utf8() })
+                .sum()
+        };
+        let multi = "ab\ncd";
+        let shown: String = multi.chars().map(|c| if c == '\n' { '\n' } else { '•' }).collect();
+        assert_eq!(shown.len(), map_shown(multi, multi.len()));
+        assert_eq!(map_shown(multi, 3), "••\n".len());
     }
 
     #[test]

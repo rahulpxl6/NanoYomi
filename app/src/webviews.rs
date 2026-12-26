@@ -708,9 +708,15 @@ impl WebViewHost {
         let op = s("wv");
         if op == "create" {
             if let Some(old) = self.views.remove(&view) {
+                COOKIE_EPOCH.fetch_add(1, Ordering::Release);
                 if self.presented == Some(view) {
                     self.presented = None;
                     native::hide_window(&old);
+                    let _ = self.cookie_tx.unbounded_send(CookieQueueItem::Notify {
+                        view,
+                        kind: "presentClosed",
+                        fields: json!({}),
+                    });
                 }
                 native::cleanup(view);
                 native::clear_isolated_world(&old);

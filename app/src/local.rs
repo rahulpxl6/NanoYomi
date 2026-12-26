@@ -746,9 +746,16 @@ impl XmlDoc {
     }
 
     fn normalize_utf8_prolog(&mut self) {
-        if let Some(start) = self.prolog.find("<?xml")
-            && let Some(end_rel) = self.prolog[start..].find("?>")
-        {
+        let mut search = 0usize;
+        let start = loop {
+            let Some(rel) = self.prolog[search..].find("<?xml") else { return };
+            let idx = search + rel;
+            if self.prolog.as_bytes().get(idx + 5).is_some_and(u8::is_ascii_whitespace) {
+                break idx;
+            }
+            search = idx + 5;
+        };
+        if let Some(end_rel) = self.prolog[start..].find("?>") {
             let decl = &self.prolog[start..start + end_rel];
             let lower = decl.to_ascii_lowercase();
             if let Some(enc_idx) = lower.find("encoding") {
@@ -1822,6 +1829,12 @@ mod tests {
         let dual_status = "<ComicInfo><ty:PublishingStatusTachiyomi>Hiatus</ty:PublishingStatusTachiyomi><PublishingStatusTachiyomi>Ongoing</PublishingStatusTachiyomi></ComicInfo>";
         let updated_dual = merge_comic_info_xml(Some(dual_status), &ComicInfo { status: Some(2), ..Default::default() });
         assert_eq!(parse_comic_info(&updated_dual).status, Some(2));
+
+        // `<?xml-stylesheet ...?>` before `<?xml ...?>` must not confuse encoding normalization.
+        let mut styled = parse_xml_doc("<?xml-stylesheet type=\"text/xsl\" encoding=\"latin1\"?><?xml version=\"1.0\" encoding=\"iso-8859-1\"?><ComicInfo><Series>X</Series></ComicInfo>").unwrap();
+        styled.normalize_utf8_prolog();
+        assert!(styled.prolog.contains("<?xml-stylesheet type=\"text/xsl\" encoding=\"latin1\"?>"), "{}", styled.prolog);
+        assert!(styled.prolog.contains("<?xml version=\"1.0\" encoding=\"utf-8\"?>"), "{}", styled.prolog);
 
         // Very long archive names still produce short temp filenames within NTFS 255-char component limits.
         let long_tmp = next_temp_path(Path::new(&format!("C:/tmp/{}.cbz", "a".repeat(240))), "cbz");

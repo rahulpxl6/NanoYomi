@@ -50,7 +50,7 @@ impl Reader {
                 match images::open_image(&raw) {
                     Ok(img) => Ok(images::detect_panels(&img, rtl)),
                     Err(e) => {
-                        if e != "cancelled" {
+                        if images::is_corrupt_image_error(&e) {
                             page_cache::remove(&cache_key);
                         }
                         Ok(vec![[0., 0., 1., 1.]])
@@ -192,7 +192,10 @@ impl Reader {
             let tall = images::is_tall_estimate(raw.len(), known_dims);
             let res = images::run_job(images::Priority::PanelOcr, cancel, tall, move || {
                 let res = crate::ocr::recognize_bytes_region(&raw, &lang, crop);
-                if let Err(e) = &res && e.starts_with("Decode image failed:") {
+                if let Err(e) = &res
+                    && let Some(inner) = e.strip_prefix("Decode image failed: ")
+                    && images::is_corrupt_image_error(inner)
+                {
                     page_cache::remove(&cache_key);
                 }
                 res

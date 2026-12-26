@@ -132,17 +132,6 @@ impl Drop for CompactingGuard {
     }
 }
 
-fn is_corrupt_image_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    !lower.contains("cancelled")
-        && !lower.contains("decode queue busy")
-        && !lower.contains("decode worker failed")
-        && !lower.contains("image too large")
-        && !lower.contains("unsupported")
-        && !lower.contains("heif")
-        && lower.starts_with("not an image")
-}
-
 fn is_file_url(s: &str) -> bool {
     s.len() >= 7 && s[..7].eq_ignore_ascii_case("file://")
 }
@@ -793,7 +782,7 @@ where
                 }
                 Err(e) => {
                     // Only remove definitive corrupt/non-image flat files; preserve unsupported/limit-rejected/transient files.
-                    safe_to_remove = is_corrupt_image_error(&e);
+                    safe_to_remove = images::is_corrupt_image_error(&e);
                 }
             }
         }
@@ -1310,7 +1299,7 @@ async fn load_local(series: PathBuf, chapter: Option<String>, cache_gen: u64) ->
                     touch_cover_debounced(id, KIND_THUMB, len, cache_gen);
                     return Ok(pic);
                 }
-                Err(e) if !is_corrupt_image_error(&e) => {
+                Err(e) if !images::is_corrupt_image_error(&e) => {
                     return Err(e);
                 }
                 Err(_) => {}
@@ -1970,10 +1959,10 @@ mod tests {
         assert_eq!(file_url_to_path("file://C%3A/cover.jpg"), PathBuf::from("C:/cover.jpg"));
         assert_eq!(file_url_to_path("file:///C:/cover.jpg?v=2#frag"), PathBuf::from("C:/cover.jpg"));
 
-        assert!(is_corrupt_image_error("not an image (invalid PNG)"));
-        assert!(!is_corrupt_image_error("cancelled"));
-        assert!(!is_corrupt_image_error("decode queue busy"));
-        assert!(!is_corrupt_image_error("image too large (20000x20000)"));
-        assert!(!is_corrupt_image_error("unsupported animated AVIF sequence"));
+        assert!(images::is_corrupt_image_error("not an image (invalid PNG)"));
+        assert!(!images::is_corrupt_image_error("cancelled"));
+        assert!(!images::is_corrupt_image_error("decode queue busy"));
+        assert!(!images::is_corrupt_image_error("image too large (20000x20000)"));
+        assert!(!images::is_corrupt_image_error("unsupported animated AVIF sequence"));
     }
 }

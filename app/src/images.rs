@@ -780,6 +780,18 @@ pub async fn decode_cover_bytes_priority(
     .await
 }
 
+/// Returns true only for definitive corrupt/non-image decode errors (never transient, limit, or unsupported errors).
+pub(crate) fn is_corrupt_image_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    !lower.contains("cancelled")
+        && !lower.contains("decode queue busy")
+        && !lower.contains("decode worker failed")
+        && !lower.contains("image too large")
+        && !lower.contains("unsupported")
+        && !lower.contains("heif")
+        && lower.starts_with("not an image")
+}
+
 pub(crate) fn open_image(bytes: &[u8]) -> Result<DynamicImage, String> {
     open(bytes)
 }
@@ -1830,6 +1842,16 @@ mod tests {
         assert!(avif_has_avis_brand(&ftyp));
         ftyp[20..24].copy_from_slice(b"miaf");
         assert!(!avif_has_avis_brand(&ftyp));
+    }
+
+    #[test]
+    fn corrupt_image_error_excludes_limits_unsupported_and_transient_errors() {
+        assert!(is_corrupt_image_error("not an image (invalid PNG)"));
+        assert!(!is_corrupt_image_error("cancelled"));
+        assert!(!is_corrupt_image_error("decode queue busy"));
+        assert!(!is_corrupt_image_error("decode worker failed"));
+        assert!(!is_corrupt_image_error("image too large (20000x20000)"));
+        assert!(!is_corrupt_image_error("unsupported animated AVIF sequence"));
     }
 
     #[test]

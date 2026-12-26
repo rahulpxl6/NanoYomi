@@ -424,10 +424,12 @@ impl Reader {
 
     pub(super) fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let screen = f32::from(self.viewport.height) * 0.85;
+        let mods = &ev.keystroke.modifiers;
+        let no_cmd = !mods.control && !mods.alt && !mods.platform;
         match (self.mode, ev.keystroke.key.as_str()) {
-            (_, "=" | "+") => self.set_zoom(self.zoom + ZOOM_STEP, cx),
-            (_, "-") => self.set_zoom(self.zoom - ZOOM_STEP, cx),
-            (_, "0") => self.reset_zoom(cx),
+            (_, "=" | "+") if no_cmd => self.set_zoom(self.zoom + ZOOM_STEP, cx),
+            (_, "-") if no_cmd => self.set_zoom(self.zoom - ZOOM_STEP, cx),
+            (_, "0") if no_cmd => self.reset_zoom(cx),
             (_, "escape") => {
                 if self.ocr_selecting {
                     self.ocr_selecting = false;
@@ -444,33 +446,34 @@ impl Reader {
                     cx.emit(ReaderEvent::Close);
                 }
             }
-            (_, "v") => self.toggle_mode(window, cx),
-            (_, "g") if self.mode == Mode::Vertical || self.effective_double_page() => self.cycle_page_gap(cx),
-            (_, "f" | "f11") => window.toggle_fullscreen(),
-            (_, "b") => self.open_in_browser(cx),
-            (_, "m") => self.toggle_bookmark_chapter(cx),
-            (_, "h") => {
+            (_, "v") if no_cmd => self.toggle_mode(window, cx),
+            (_, "g") if no_cmd && (self.mode == Mode::Vertical || self.effective_double_page()) => self.cycle_page_gap(cx),
+            (_, "f") if no_cmd => window.toggle_fullscreen(),
+            (_, "f11") => window.toggle_fullscreen(),
+            (_, "b") if no_cmd => self.open_in_browser(cx),
+            (_, "m") if no_cmd => self.toggle_bookmark_chapter(cx),
+            (_, "h") if no_cmd => {
                 self.store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.reader_hud = !p.reader_hud));
                 cx.notify();
             }
-            (Mode::Paged, "p") if !ev.is_held => self.toggle_panel_mode(cx),
-            (_, "t") if !ev.is_held => {
+            (Mode::Paged, "p") if no_cmd && !ev.is_held => self.toggle_panel_mode(cx),
+            (_, "t") if no_cmd && !ev.is_held => {
                 if self.ocr_open {
                     self.close_ocr_drawer(cx);
                 } else {
                     self.run_ocr(cx);
                 }
             }
-            (Mode::Vertical, "a") if !ev.is_held => self.toggle_auto_scroll(cx),
-            (Mode::Paged, "d") => self.set_page_layout(if self.effective_double_page() { "single" } else { "double" }, window, cx),
-            (Mode::Paged, "o") if self.effective_double_page() => self.toggle_shift(window, cx),
-            (Mode::Paged, "right") if ev.keystroke.modifiers.shift => self.step_single(self.forward(), window, cx),
-            (Mode::Paged, "left") if ev.keystroke.modifiers.shift => self.step_single(-self.forward(), window, cx),
-            (Mode::Paged, "right") => self.go(self.forward(), window, cx),
-            (Mode::Paged, "left") => self.go(-self.forward(), window, cx),
-            (Mode::Paged, "space" | "pagedown" | "down") => self.go(1, window, cx),
-            (Mode::Paged, "pageup" | "up") => self.go(-1, window, cx),
-            (Mode::Paged, "home") => {
+            (Mode::Vertical, "a") if no_cmd && !ev.is_held => self.toggle_auto_scroll(cx),
+            (Mode::Paged, "d") if no_cmd => self.set_page_layout(if self.effective_double_page() { "single" } else { "double" }, window, cx),
+            (Mode::Paged, "o") if no_cmd && self.effective_double_page() => self.toggle_shift(window, cx),
+            (Mode::Paged, "right") if no_cmd && mods.shift => self.step_single(self.forward(), window, cx),
+            (Mode::Paged, "left") if no_cmd && mods.shift => self.step_single(-self.forward(), window, cx),
+            (Mode::Paged, "right") if no_cmd => self.go(self.forward(), window, cx),
+            (Mode::Paged, "left") if no_cmd => self.go(-self.forward(), window, cx),
+            (Mode::Paged, "space" | "pagedown" | "down") if no_cmd => self.go(1, window, cx),
+            (Mode::Paged, "pageup" | "up") if no_cmd => self.go(-1, window, cx),
+            (Mode::Paged, "home") if no_cmd => {
                 self.ocr_selecting = false;
                 self.ocr_drag = None;
                 self.ocr_crop = None;
@@ -484,7 +487,7 @@ impl Reader {
                 }
                 cx.notify();
             }
-            (Mode::Paged, "end") if !self.pages.is_empty() => {
+            (Mode::Paged, "end") if no_cmd && !self.pages.is_empty() => {
                 self.ocr_selecting = false;
                 self.ocr_drag = None;
                 self.ocr_crop = None;
@@ -498,23 +501,23 @@ impl Reader {
                 }
                 cx.notify();
             }
-            (Mode::Vertical, "home") => {
+            (Mode::Vertical, "home") if no_cmd => {
                 self.reading_up = true;
                 self.strip.scroll_to_reveal_item(0);
                 cx.notify();
             }
-            (Mode::Vertical, "end") if !self.pages.is_empty() => {
+            (Mode::Vertical, "end") if no_cmd && !self.pages.is_empty() => {
                 self.reading_up = false;
                 let last = self.pages.len() - 1;
                 self.strip.scroll_to_reveal_item(self.strip_pos(last));
                 cx.notify();
             }
-            (Mode::Vertical, "left") if !ev.is_held => self.prev_chapter(cx),
-            (Mode::Vertical, "right") if !ev.is_held => self.next_chapter(cx),
-            (Mode::Vertical, "down" | "s") => self.glide_by(KEY_STEP, cx),
-            (Mode::Vertical, "up" | "w") => self.glide_by(-KEY_STEP, cx),
-            (Mode::Vertical, "space" | "pagedown") => self.glide_by(screen, cx),
-            (Mode::Vertical, "pageup") => self.glide_by(-screen, cx),
+            (Mode::Vertical, "left") if no_cmd && !ev.is_held => self.prev_chapter(cx),
+            (Mode::Vertical, "right") if no_cmd && !ev.is_held => self.next_chapter(cx),
+            (Mode::Vertical, "down" | "s") if no_cmd => self.glide_by(KEY_STEP, cx),
+            (Mode::Vertical, "up" | "w") if no_cmd => self.glide_by(-KEY_STEP, cx),
+            (Mode::Vertical, "space" | "pagedown") if no_cmd => self.glide_by(screen, cx),
+            (Mode::Vertical, "pageup") if no_cmd => self.glide_by(-screen, cx),
             _ => return,
         }
         cx.stop_propagation();

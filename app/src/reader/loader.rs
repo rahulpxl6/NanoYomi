@@ -444,8 +444,8 @@ impl Reader {
                         .await
                     }
                 };
-                if let Err(e) = &res && !matches!(e.as_str(), "cancelled" | "decode queue busy" | "decode worker failed") {
-                    // Only reached after page bytes were loaded; safe to evict corrupt cached entries.
+                if let Err(e) = &res && images::is_corrupt_image_error(e) {
+                    // Only remove definitive corrupt/non-image cache entries (preserve transient, limit, and unsupported errors).
                     page_cache::remove(&cache_key);
                 }
                 res.map(|pic| Some((pic, dims)))
