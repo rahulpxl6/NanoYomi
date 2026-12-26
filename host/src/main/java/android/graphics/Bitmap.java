@@ -211,8 +211,7 @@ public final class Bitmap {
         requireImage().setRGB(x, y, width, height, pixels, offset, stride);
     }
 
-    private int[] directPixels() {
-        BufferedImage img = image;
+    private int[] directPixels(BufferedImage img) {
         return img != null && img.getType() == BufferedImage.TYPE_INT_ARGB && img.getRaster().getDataBuffer() instanceof DataBufferInt db
             ? db.getData()
             : null;
@@ -237,7 +236,7 @@ public final class Bitmap {
             img.setRGB(0, 0, w, h, px, 0, w);
             return;
         }
-        int[] direct = directPixels();
+        int[] direct = directPixels(img);
         int[] px = direct != null ? direct : new int[n];
         if (src instanceof ByteBuffer b) {
             if (b.remaining() < n * 4) throw new RuntimeException("Buffer not large enough for pixels");
@@ -266,7 +265,7 @@ public final class Bitmap {
         BufferedImage img = requireImage();
         if (dst == null) throw new NullPointerException("dst buffer is null");
         int w = width, h = height, n = Math.multiplyExact(w, h);
-        int[] px = directPixels();
+        int[] px = directPixels(img);
         if (px == null) px = img.getRGB(0, 0, w, h, null, 0, w);
         if (config == Config.RGB_565) {
             if (dst instanceof ShortBuffer sb) {

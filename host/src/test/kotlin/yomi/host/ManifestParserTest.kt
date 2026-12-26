@@ -43,6 +43,32 @@ class ManifestParserTest {
     }
 
     @Test
+    fun rejectsBinaryAxmlStringOffsetIntegerOverflow() {
+        val poolSize = 28 + 4
+        val pool = ByteBuffer.allocate(poolSize).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(0x0001.toShort())
+            putShort(28.toShort())
+            putInt(poolSize)
+            putInt(1) // stringCount
+            putInt(0) // styleCount
+            putInt(0) // flags
+            putInt(poolSize) // stringsStart == chunkEnd
+            putInt(0) // stylesStart
+            putInt(0x7FFF_FFF0) // wraps negative if added to dataBase as 32-bit Int
+        }.array()
+        val axml = ByteBuffer.allocate(8 + pool.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(0x0003.toShort())
+            putShort(8.toShort())
+            putInt(8 + pool.size)
+            put(pool)
+        }.array()
+        val ex = assertThrows(IllegalArgumentException::class.java) {
+            ManifestParser.parse(axml)
+        }
+        assertEquals("AXML string offset out of bounds", ex.message)
+    }
+
+    @Test
     fun parsesBinaryAxmlUtf16AndUtf8() {
         for (utf8 in listOf(false, true)) {
             val bytes = buildAxml(utf8)

@@ -87,11 +87,16 @@ class HostCoverage31eTest {
     @Test
     fun hostHandleRejectsBadOpsAndUpdatesNetworkSettings() = runBlocking {
         val dir = Files.createTempDirectory("yomi-host-31e").toFile()
+        val prevDir = Context().dataDir
+        val existing = runCatching { Injekt.get<NetworkHelper>() }.getOrNull()
+        val nh = existing ?: NetworkHelper(Application().also { Context.setDataDir(dir) }).also { Injekt.addSingleton(it) }
+        val prevDoh = nh.doh.endpoint
+        val prevDsEnabled = nh.dataSaver.enabled
+        val prevDsQuality = nh.dataSaver.quality
+        val prevDsProxy = nh.dataSaver.proxyPrefix
+        val prevDsAllowHttp = nh.dataSaver.allowHttpProxy
         try {
             Context.setDataDir(dir)
-            val nh = runCatching { Injekt.get<NetworkHelper>() }.getOrElse {
-                NetworkHelper(Application()).also { Injekt.addSingleton(it) }
-            }
             nh.clearAll()
             val host = Host()
             assertThrows(IllegalArgumentException::class.java) {
@@ -162,18 +167,26 @@ class HostCoverage31eTest {
                 }
             }
         } finally {
-            dir.deleteRecursively()
+            nh.doh.endpoint = prevDoh
+            nh.dataSaver.enabled = prevDsEnabled
+            nh.dataSaver.quality = prevDsQuality
+            nh.dataSaver.proxyPrefix = prevDsProxy
+            nh.dataSaver.allowHttpProxy = prevDsAllowHttp
+            nh.mangaDexAuth.set("", 0L)
+            nh.clearAll()
+            Context.setDataDir(prevDir)
+            if (existing != null) dir.deleteRecursively() else dir.deleteOnExit()
         }
     }
 
     @Test
     fun cloudflareInterceptorThrowsClosesBodyAndFallsBackToHeaderUa() {
         val dir = Files.createTempDirectory("yomi-cf-31e").toFile()
+        val prevDir = Context().dataDir
+        val existing = runCatching { Injekt.get<NetworkHelper>() }.getOrNull()
+        val nh = existing ?: NetworkHelper(Application().also { Context.setDataDir(dir) }).also { Injekt.addSingleton(it) }
         try {
             Context.setDataDir(dir)
-            val nh = runCatching { Injekt.get<NetworkHelper>() }.getOrElse {
-                NetworkHelper(Application()).also { Injekt.addSingleton(it) }
-            }
             val bodyClosed = AtomicBoolean(false)
             val solvedUa = "Mozilla/5.0 Chrome/142.0.0.0 SolvedUA/1.0"
             nh.userAgents.set("cf.test", solvedUa)
@@ -214,7 +227,9 @@ class HostCoverage31eTest {
             assertEquals("ReqUA/1", exFallback.userAgent)
             nh.userAgents.clear()
         } finally {
-            dir.deleteRecursively()
+            nh.userAgents.clear()
+            Context.setDataDir(prevDir)
+            if (existing != null) dir.deleteRecursively() else dir.deleteOnExit()
         }
     }
 
@@ -322,6 +337,7 @@ class HostCoverage31eTest {
     @Test
     fun settingsMultiSelectEditTextTwoStateAndRejectedChangeListener() {
         val dir = Files.createTempDirectory("yomi-set-31e").toFile()
+        val prevDir = Context().dataDir
         try {
             Context.setDataDir(dir)
             val src = object : Source, ConfigurableSource {
@@ -371,6 +387,7 @@ class HostCoverage31eTest {
             assertEquals(setOf("1", "2"), all["multi"]!!["value"]!!.jsonArray.map { it.jsonPrimitive.content }.toSet())
             assertEquals("", all["txt"]!!["value"]!!.jsonPrimitive.content)
         } finally {
+            Context.setDataDir(prevDir)
             dir.deleteRecursively()
         }
     }
@@ -378,6 +395,7 @@ class HostCoverage31eTest {
     @Test
     fun webViewsOnEventRoutesMessageConsoleRequestAndPresentClosed() {
         val dir = Files.createTempDirectory("yomi-wv-31e").toFile()
+        val prevDir = Context().dataDir
         try {
             Context.setDataDir(dir)
             val started = CountDownLatch(1)
@@ -483,6 +501,7 @@ class HostCoverage31eTest {
             assertTrue(intercepts.first { it["id"]?.jsonPrimitive?.content == "r3" }["error"]!!.jsonPrimitive.boolean)
             WebViews.wvInterceptDir().deleteRecursively()
         } finally {
+            Context.setDataDir(prevDir)
             dir.deleteRecursively()
         }
     }
@@ -490,9 +509,11 @@ class HostCoverage31eTest {
     @Test
     fun httpSourceTurkishLocaleFilePrefsTypesAndHandlerEdgeCases() {
         val dir = Files.createTempDirectory("yomi-misc-31e").toFile()
+        val prevDir = Context().dataDir
+        val existing = runCatching { Injekt.get<NetworkHelper>() }.getOrNull()
         try {
             Context.setDataDir(dir)
-            if (runCatching { Injekt.get<NetworkHelper>() }.isFailure) {
+            if (existing == null) {
                 Injekt.addSingleton(NetworkHelper(Application()))
             }
             val prev = Locale.getDefault()
@@ -593,7 +614,8 @@ class HostCoverage31eTest {
             Archive.readFree(arc)
             assertThrows(IllegalStateException::class.java) { Archive.readNextHeader(arc) }
         } finally {
-            dir.deleteRecursively()
+            Context.setDataDir(prevDir)
+            if (existing != null) dir.deleteRecursively() else dir.deleteOnExit()
         }
     }
 }

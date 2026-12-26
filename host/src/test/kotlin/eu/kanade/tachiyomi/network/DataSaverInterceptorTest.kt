@@ -59,6 +59,8 @@ class DataSaverInterceptorTest {
         ds.proxyPrefix = "https://proxy.example/img"
         assertNull(ds.buildProxyRequest(imgReq("http://127.0.0.1:8080/p.jpg")))
         assertNull(ds.buildProxyRequest(imgReq("http://localhost/p.png")))
+        assertNull(ds.buildProxyRequest(imgReq("http://[::1]/p.png")))
+        assertNotNull(ds.buildProxyRequest(imgReq("https://127.example.com/p.jpg")))
     }
 
     @Test

@@ -121,7 +121,7 @@ open class WebView(context: Context?) : ViewGroup(context) {
 
     open fun evaluateJavascript(script: String, resultCallback: ValueCallback<String>?) {
         if (destroyed) return
-        val cb = resultCallback?.let { WebViews.callback(it) }
+        val cb = resultCallback?.let { WebViews.callback(it, id) }
         WebViews.send("eval", id) {
             put("script", script)
             if (cb != null) put("cb", cb)

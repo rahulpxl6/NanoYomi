@@ -8,7 +8,7 @@ import java.nio.ByteBuffer;
 /** One frame per image, as RGBA bytes, decoded with BitmapFactory. Never HDR. */
 public final class ImageDecoder implements AutoCloseable {
     public static final Companion Companion = new Companion();
-    private Bitmap image;
+    private volatile Bitmap image;
 
     private ImageDecoder(Bitmap image) { this.image = image; }
 
@@ -16,9 +16,15 @@ public final class ImageDecoder implements AutoCloseable {
 
     /** The image once, then null. */
     public Frame decodeNext() {
-        if (image == null || image.isRecycled()) return null;
-        Bitmap b = image;
-        image = null;
+        final Bitmap b;
+        synchronized (this) {
+            if (image == null || image.isRecycled()) {
+                image = null;
+                return null;
+            }
+            b = image;
+            image = null;
+        }
         try {
             long bytes = (long) b.getWidth() * (long) b.getHeight() * 4L;
             if (bytes <= 0L || bytes > Integer.MAX_VALUE) {
@@ -34,9 +40,13 @@ public final class ImageDecoder implements AutoCloseable {
     }
 
     @Override public void close() {
-        if (image != null) {
-            image.recycle();
+        final Bitmap b;
+        synchronized (this) {
+            b = image;
             image = null;
+        }
+        if (b != null) {
+            b.recycle();
         }
     }
 

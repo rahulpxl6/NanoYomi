@@ -179,81 +179,101 @@ class NetworkShimsTest {
     @Test
     fun hostCookieJarPersistsSessionCookiesDistinguishesHostOnlyAndSkipsBadCookies() {
         val dir = Files.createTempDirectory("jar-test").toFile()
-        val file = File(dir, "cookies.txt")
-        val jar = HostCookieJar(file, flushDelayMs = 5_000L)
-        val url = "https://example.com/manga".toHttpUrl()
-        jar.add(
-            url,
-            listOf(
-                "not a valid cookie",
-                "sess=abc; Path=/; HttpOnly", // session cookie (persistent = false)
-                "host=1; Path=/",
-                "dom=2; Path=/; Domain=example.com",
-            ),
-        )
-        // Add same cookie name/domain/path with hostOnly=false vs hostOnly=true
-        jar.add(url, listOf("dup=host; Path=/", "dup=domain; Path=/; Domain=example.com"))
-        jar.flush()
-        assertTrue(file.exists())
+        try {
+            val file = File(dir, "cookies.txt")
+            val jar = HostCookieJar(file, flushDelayMs = 5_000L)
+            val url = "https://example.com/manga".toHttpUrl()
+            jar.add(
+                url,
+                listOf(
+                    "not a valid cookie",
+                    "sess=abc; Path=/; HttpOnly", // session cookie (persistent = false)
+                    "host=1; Path=/",
+                    "dom=2; Path=/; Domain=example.com",
+                ),
+            )
+            // Add same cookie name/domain/path with hostOnly=false vs hostOnly=true
+            jar.add(url, listOf("dup=host; Path=/", "dup=domain; Path=/; Domain=example.com"))
+            jar.flush()
+            assertTrue(file.exists())
 
-        val reloaded = HostCookieJar(file, flushDelayMs = 0L)
-        val loaded = reloaded.loadForRequest(url)
-        assertTrue(loaded.any { it.name == "sess" && it.value == "abc" && !it.persistent })
-        assertEquals(2, loaded.count { it.name == "dup" })
-        assertTrue(loaded.any { it.name == "dup" && it.hostOnly && it.value == "host" })
-        assertTrue(loaded.any { it.name == "dup" && !it.hostOnly && it.value == "domain" })
-        val subLoaded = reloaded.loadForRequest("https://sub.example.com/manga".toHttpUrl())
-        assertTrue(subLoaded.any { it.name == "dup" && it.value == "domain" })
-        assertFalse(subLoaded.any { it.name == "dup" && it.value == "host" })
+            val reloaded = HostCookieJar(file, flushDelayMs = 0L)
+            val loaded = reloaded.loadForRequest(url)
+            assertTrue(loaded.any { it.name == "sess" && it.value == "abc" && !it.persistent })
+            assertEquals(2, loaded.count { it.name == "dup" })
+            assertTrue(loaded.any { it.name == "dup" && it.hostOnly && it.value == "host" })
+            assertTrue(loaded.any { it.name == "dup" && !it.hostOnly && it.value == "domain" })
+            val subLoaded = reloaded.loadForRequest("https://sub.example.com/manga".toHttpUrl())
+            assertTrue(subLoaded.any { it.name == "dup" && it.value == "domain" })
+            assertFalse(subLoaded.any { it.name == "dup" && it.value == "host" })
 
-        reloaded.clear()
-        assertFalse(file.exists())
-        assertTrue(reloaded.loadForRequest(url).isEmpty())
-        dir.deleteRecursively()
+            reloaded.clear()
+            assertFalse(file.exists())
+            assertTrue(reloaded.loadForRequest(url).isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test
     fun userAgentOverridesNormalizeSanitizeAndPreserveSubdomainCdnUa() {
         val dir = Files.createTempDirectory("ua-test").toFile()
-        val file = File(dir, "ua.txt")
-        val ua = UserAgentOverrides(file)
-        ua.set("EXAMPLE.COM.", "CustomSolver/1.0\r\n\tEvil\u00e9")
-        assertEquals("CustomSolver/1.0Evil", ua.forHost("example.com"))
-        assertEquals("CustomSolver/1.0Evil", ua.forHost("cdn.EXAMPLE.com"))
-        assertEquals(0, dir.listFiles()?.count { it.name.endsWith(".tmp") } ?: 0)
+        try {
+            val file = File(dir, "ua.txt")
+            val ua = UserAgentOverrides(file)
+            ua.set("EXAMPLE.COM.", "CustomSolver/1.0\r\n\tEvil\u00e9")
+            assertEquals("CustomSolver/1.0Evil", ua.forHost("example.com"))
+            assertEquals("CustomSolver/1.0Evil", ua.forHost("cdn.EXAMPLE.com"))
+            assertEquals(0, dir.listFiles()?.count { it.name.endsWith(".tmp") } ?: 0)
 
-        val reloaded = UserAgentOverrides(file)
-        assertEquals("CustomSolver/1.0Evil", reloaded.forHost("example.com"))
+            val reloaded = UserAgentOverrides(file)
+            assertEquals("CustomSolver/1.0Evil", reloaded.forHost("example.com"))
 
-        val client = OkHttpClient.Builder()
-            .addInterceptor(reloaded)
-            .addInterceptor(
-                Interceptor { chain ->
-                    Response.Builder()
-                        .request(chain.request())
-                        .protocol(Protocol.HTTP_1_1)
-                        .code(200)
-                        .message("OK")
-                        .body("".toResponseBody())
-                        .build()
-                },
-            )
-            .build()
+            val client = OkHttpClient.Builder()
+                .addInterceptor(reloaded)
+                .addInterceptor(
+                    Interceptor { chain ->
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body("".toResponseBody())
+                            .build()
+                    },
+                )
+                .build()
 
-        // Exact host always uses solved UA (even if extension set a custom UA).
-        val exact = client.newCall(Request.Builder().url("https://example.com/").header("User-Agent", "ExtUA/1").build()).execute()
-        assertEquals("CustomSolver/1.0Evil", exact.request.header("User-Agent"))
-        // Subdomain with default UA adopts solved UA.
-        val subDefault = client.newCall(Request.Builder().url("https://cdn.example.com/").header("User-Agent", NetworkHelper.USER_AGENT).build()).execute()
-        assertEquals("CustomSolver/1.0Evil", subDefault.request.header("User-Agent"))
-        // Subdomain with explicit extension CDN UA is preserved.
-        val subCustom = client.newCall(Request.Builder().url("https://cdn.example.com/").header("User-Agent", "CdnSpecial/9").build()).execute()
-        assertEquals("CdnSpecial/9", subCustom.request.header("User-Agent"))
+            // Exact host always uses solved UA (even if extension set a custom UA).
+            client.newCall(Request.Builder().url("https://example.com/").header("User-Agent", "ExtUA/1").build()).execute().use { exact ->
+                assertEquals("CustomSolver/1.0Evil", exact.request.header("User-Agent"))
+            }
+            // Subdomain with default UA adopts solved UA.
+            client.newCall(Request.Builder().url("https://cdn.example.com/").header("User-Agent", NetworkHelper.USER_AGENT).build()).execute().use { subDefault ->
+                assertEquals("CustomSolver/1.0Evil", subDefault.request.header("User-Agent"))
+            }
+            // Subdomain with explicit extension CDN UA is preserved.
+            client.newCall(Request.Builder().url("https://cdn.example.com/").header("User-Agent", "CdnSpecial/9").build()).execute().use { subCustom ->
+                assertEquals("CdnSpecial/9", subCustom.request.header("User-Agent"))
+            }
 
-        reloaded.clear()
-        assertNull(reloaded.forHost("example.com"))
-        assertFalse(file.exists())
-        dir.deleteRecursively()
+            reloaded.clear()
+            assertFalse(reloaded.forHost("example.com") != null)
+            assertFalse(file.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun loopbackCheckRejectsSpoofedSubdomainAndIpv6CanonicalizerIsStrict() {
+        assertTrue(DynamicDohDns.isLoopbackHost("localhost"))
+        assertTrue(DynamicDohDns.isLoopbackHost("127.0.0.1"))
+        assertTrue(DynamicDohDns.isLoopbackHost("[::1]"))
+        assertFalse(DynamicDohDns.isLoopbackHost("127.example.com"))
+        assertEquals("::1", DynamicDohDns.canonicalIpv6Literal("0:0:0:0:0:0:0:1"))
+        assertNull(DynamicDohDns.canonicalIpv6Literal("abcd::1::2"))
+        assertNull(DynamicDohDns.canonicalIpv6Literal("127.0.0.1"))
     }
 
     @Test
@@ -308,11 +328,12 @@ class NetworkShimsTest {
     @Test
     fun cookieManagerRemovesSessionAndAllCookies() {
         val dir = Files.createTempDirectory("cm-test").toFile()
-        val helper = runCatching { Injekt.get<NetworkHelper>() }
-            .getOrElse {
-                android.content.Context.setDataDir(dir)
-                NetworkHelper(android.app.Application()).also { h -> Injekt.addSingleton(h) }
-            }
+        val prevDir = android.content.Context().dataDir
+        val existing = runCatching { Injekt.get<NetworkHelper>() }.getOrNull()
+        val helper = existing ?: run {
+            android.content.Context.setDataDir(dir)
+            NetworkHelper(android.app.Application()).also { h -> Injekt.addSingleton(h) }
+        }
         val cm = android.webkit.CookieManager.getInstance()
         try {
             helper.cookieJar.clear()
@@ -331,7 +352,8 @@ class NetworkShimsTest {
             assertNull(cm.getCookie("https://example.com/"))
         } finally {
             helper.cookieJar.clear()
-            dir.deleteRecursively()
+            android.content.Context.setDataDir(prevDir)
+            if (existing != null) dir.deleteRecursively() else dir.deleteOnExit()
         }
     }
 }

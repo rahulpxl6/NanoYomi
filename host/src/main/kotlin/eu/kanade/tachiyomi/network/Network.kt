@@ -209,7 +209,7 @@ class UserAgentOverrides(private val file: File) : okhttp3.Interceptor {
 
     companion object {
         // Match Edg/ before Chrome/ because Edge UAs include both tokens (sometimes differing majors).
-        private val EDGE_MAJOR_RE = Regex("""Edg/(\d+)\.""")
+        private val EDGE_MAJOR_RE = Regex("""(?:Edg|EdgA|EdgiOS)/(\d+)\.""")
         private val CHROME_MAJOR_RE = Regex("""(?:Chrome|Chromium)/(\d+)\.""")
         private val HIGH_ENTROPY_HINTS = listOf(
             "Sec-CH-UA-Full-Version-List",
@@ -226,6 +226,7 @@ class UserAgentOverrides(private val file: File) : okhttp3.Interceptor {
                 req.header("Sec-CH-UA-Mobile") != null ||
                 HIGH_ENTROPY_HINTS.any { req.header(it) != null }
             if (!hasAnyHint) return false
+            // Match Edg/EdgA/EdgiOS before Chrome/ because Edge UAs include both tokens (sometimes differing majors).
             val edgeMajor = EDGE_MAJOR_RE.find(ua)?.groupValues?.get(1)
             val major = edgeMajor ?: CHROME_MAJOR_RE.find(ua)?.groupValues?.get(1)
             var changed = false
@@ -241,7 +242,7 @@ class UserAgentOverrides(private val file: File) : okhttp3.Interceptor {
             }
             val brand = if (edgeMajor != null) "Microsoft Edge" else "Google Chrome"
             val chUa = "\"Chromium\";v=\"$major\", \"$brand\";v=\"$major\", \"Not.A/Brand\";v=\"99\""
-            var identityChanged = false
+            var identityChanged = req.header("Sec-CH-UA") == null && HIGH_ENTROPY_HINTS.any { req.header(it) != null }
             if (req.header("Sec-CH-UA") != null && req.header("Sec-CH-UA") != chUa) {
                 builder.header("Sec-CH-UA", chUa)
                 changed = true
@@ -249,6 +250,7 @@ class UserAgentOverrides(private val file: File) : okhttp3.Interceptor {
             }
             val platform = when {
                 ua.contains("Windows", ignoreCase = true) -> "\"Windows\""
+                ua.contains("iPhone", ignoreCase = true) || ua.contains("iPad", ignoreCase = true) || ua.contains("iPod", ignoreCase = true) -> "\"iOS\""
                 ua.contains("Macintosh", ignoreCase = true) || ua.contains("Mac OS X", ignoreCase = true) -> "\"macOS\""
                 ua.contains("Android", ignoreCase = true) -> "\"Android\""
                 ua.contains("Linux", ignoreCase = true) -> "\"Linux\""
@@ -368,7 +370,7 @@ private fun writeAtomically(file: File, content: String) {
 class HostCookieJar(private val file: File, private val flushDelayMs: Long = 500L) : okhttp3.CookieJar {
     private val cookies = LinkedHashMap<String, okhttp3.Cookie>()
     private val lock = Any()
-    private val ipcQueue = ArrayDeque<Pair<Long, Pair<String, List<String>>>>()
+    private val ipcQueue = ArrayDeque<Triple<Long, String, List<okhttp3.Cookie>>>()
     private var ipcGen = 0L
     private var ipcRunning = false
     private var dirty = false
@@ -407,7 +409,7 @@ class HostCookieJar(private val file: File, private val flushDelayMs: Long = 500
         val shouldDrain = synchronized(lock) {
             cookies.forEach { this.cookies[key(it)] = it }
             scheduleFlushLocked()
-            ipcQueue.addLast(ipcGen to (url.toString() to cookies.map { it.toString() }))
+            ipcQueue.addLast(Triple(ipcGen, url.toString(), cookies))
             if (!ipcRunning) {
                 ipcRunning = true
                 true
@@ -426,7 +428,7 @@ class HostCookieJar(private val file: File, private val flushDelayMs: Long = 500
                     return
                 }
                 val item = ipcQueue.removeFirst()
-                if (item.first != ipcGen) continue else item.second
+                if (item.first != ipcGen) continue else item.second to item.third.map { it.toString() }
             }
             yomi.host.WebViews.cookiesStored(next.first, next.second)
         }
@@ -476,7 +478,15 @@ class HostCookieJar(private val file: File, private val flushDelayMs: Long = 500
 
     fun removeSessionCookies(): Boolean = synchronized(lock) {
         val removed = cookies.values.removeIf { !it.persistent }
-        if (removed) scheduleFlushLocked()
+        if (removed) {
+            val kept = ipcQueue.mapNotNull { (gen, url, list) ->
+                val persistent = list.filter { it.persistent }
+                if (persistent.isEmpty()) null else Triple(gen, url, persistent)
+            }
+            ipcQueue.clear()
+            ipcQueue.addAll(kept)
+            scheduleFlushLocked()
+        }
         removed
     }
 
@@ -774,9 +784,10 @@ class DynamicDohDns internal constructor(
             val root = runCatching {
                 kotlinx.serialization.json.Json.parseToJsonElement(raw) as? kotlinx.serialization.json.JsonObject
             }.getOrNull() ?: return QueryOutcome.Error
-            val status = (root["Status"] as? kotlinx.serialization.json.JsonPrimitive)?.let {
-                it.content.toIntOrNull()
-            } ?: 0
+            val statusPrim = (root["Status"] as? kotlinx.serialization.json.JsonPrimitive)
+                ?.takeIf { it !is kotlinx.serialization.json.JsonNull && !it.isString }
+                ?: return QueryOutcome.Error
+            val status = statusPrim.content.toIntOrNull() ?: return QueryOutcome.Error
             if (status == 3) return QueryOutcome.NoRecords
             if (status != 0) return QueryOutcome.Error
             val answers = root["Answer"] as? kotlinx.serialization.json.JsonArray ?: return QueryOutcome.NoRecords
@@ -785,14 +796,20 @@ class DynamicDohDns internal constructor(
             var minTtl = DNS_TTL_MAX_S
             for (el in answers) {
                 val obj = el as? kotlinx.serialization.json.JsonObject ?: continue
-                val typeNum = (obj["type"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull()
-                if (typeNum != null && typeNum != expectedQtype) continue
-                val data = (obj["data"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim() ?: continue
-                if (!strictIpString(data, expectedQtype)) continue
-                val addr = runCatching { java.net.InetAddress.getByName(data) }.getOrNull() ?: continue
+                val typePrim = (obj["type"] as? kotlinx.serialization.json.JsonPrimitive)
+                    ?.takeIf { it !is kotlinx.serialization.json.JsonNull && !it.isString }
+                    ?: continue
+                val typeNum = typePrim.content.toIntOrNull() ?: continue
+                if (typeNum != expectedQtype) continue
+                val data = (obj["data"] as? kotlinx.serialization.json.JsonPrimitive)
+                    ?.takeIf { it !is kotlinx.serialization.json.JsonNull && it.isString }
+                    ?.content?.trim() ?: continue
+                val addr = parseStrictIpLiteral(data, expectedQtype) ?: continue
                 if (addr.address.size != expectedBytes) continue
                 addrs.add(addr)
-                val ttl = (obj["TTL"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull()
+                val ttl = (obj["TTL"] as? kotlinx.serialization.json.JsonPrimitive)
+                    ?.takeIf { it !is kotlinx.serialization.json.JsonNull && !it.isString }
+                    ?.content?.toLongOrNull()
                 if (ttl != null) {
                     minTtl = minOf(minTtl, ttl.coerceIn(DNS_TTL_MIN_S.toLong(), DNS_TTL_MAX_S.toLong()).toInt())
                 }
@@ -800,9 +817,100 @@ class DynamicDohDns internal constructor(
             return if (addrs.isEmpty()) QueryOutcome.NoRecords else QueryOutcome.Found(addrs, minTtl)
         }
 
-        private fun strictIpString(raw: String, qtype: Int): Boolean =
-            if (qtype == 1) IPV4_RE.matches(raw) && raw.split('.').all { it.toIntOrNull() in 0..255 }
-            else ':' in raw && raw.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+        internal fun canonicalIpv6Literal(raw: String): String? {
+            val bytes = parseIpv6Bytes(raw.trim()) ?: return null
+            val groups = IntArray(8) { i ->
+                ((bytes[i * 2].toInt() and 0xff) shl 8) or (bytes[i * 2 + 1].toInt() and 0xff)
+            }
+            var bestStart = -1
+            var bestLen = 0
+            var curStart = -1
+            var curLen = 0
+            for (i in 0 until 8) {
+                if (groups[i] == 0) {
+                    if (curStart < 0) curStart = i
+                    curLen++
+                    if (curLen > bestLen) {
+                        bestStart = curStart
+                        bestLen = curLen
+                    }
+                } else {
+                    curStart = -1
+                    curLen = 0
+                }
+            }
+            if (bestLen < 2) {
+                return groups.joinToString(":") { it.toString(16) }
+            }
+            val left = (0 until bestStart).joinToString(":") { groups[it].toString(16) }
+            val right = ((bestStart + bestLen) until 8).joinToString(":") { groups[it].toString(16) }
+            return "$left::$right"
+        }
+
+        private fun parseIpv6Bytes(raw: String): ByteArray? {
+            if (raw.isEmpty() || ':' !in raw || raw.contains(":::")) return null
+            val halves = raw.split("::", limit = 3)
+            if (halves.size > 2) return null
+            fun parseSide(side: String, allowV4Tail: Boolean): List<Int>? {
+                if (side.isEmpty()) return emptyList()
+                val parts = side.split(':')
+                val out = ArrayList<Int>()
+                for ((idx, part) in parts.withIndex()) {
+                    if ('.' in part) {
+                        if (!allowV4Tail || idx != parts.lastIndex) return null
+                        if (!IPV4_RE.matches(part)) return null
+                        val octs = part.split('.').map { it.toIntOrNull() ?: return null }
+                        if (octs.any { it !in 0..255 }) return null
+                        out += (octs[0] shl 8) or octs[1]
+                        out += (octs[2] shl 8) or octs[3]
+                    } else {
+                        if (part.isEmpty() || part.length > 4) return null
+                        val v = part.toIntOrNull(16) ?: return null
+                        if (v !in 0..0xffff) return null
+                        out += v
+                    }
+                }
+                return out
+            }
+            val left = parseSide(halves[0], allowV4Tail = halves.size == 1) ?: return null
+            val groups = if (halves.size == 2) {
+                val right = parseSide(halves[1], allowV4Tail = true) ?: return null
+                val zeros = 8 - left.size - right.size
+                if (zeros < 1) return null
+                left + List(zeros) { 0 } + right
+            } else {
+                if (left.size != 8) return null
+                left
+            }
+            val bytes = ByteArray(16)
+            for (i in 0 until 8) {
+                bytes[i * 2] = (groups[i] ushr 8).toByte()
+                bytes[i * 2 + 1] = groups[i].toByte()
+            }
+            return bytes
+        }
+
+        private fun parseStrictIpLiteral(raw: String, qtype: Int): java.net.InetAddress? =
+            if (qtype == 1) {
+                if (!IPV4_RE.matches(raw)) null
+                else {
+                    val octs = raw.split('.').map { it.toIntOrNull() ?: return null }
+                    if (octs.any { it !in 0..255 }) null
+                    else java.net.InetAddress.getByAddress(ByteArray(4) { octs[it].toByte() })
+                }
+            } else {
+                val bytes = parseIpv6Bytes(raw) ?: return null
+                java.net.InetAddress.getByAddress(bytes)
+            }
+
+        internal fun isLoopbackHost(host: String): Boolean {
+            val h = host.trim().trimStart('[').trimEnd(']').trimEnd('.').lowercase(java.util.Locale.ROOT)
+            if (h == "localhost" || h == "::1") return true
+            parseIpv6Bytes(h)?.let { b ->
+                return (0 until 15).all { b[it] == 0.toByte() } && b[15] == 1.toByte()
+            }
+            return IPV4_RE.matches(h) && h.startsWith("127.") && h.split('.').all { it.toIntOrNull() in 0..255 }
+        }
 
         internal fun parseDnsResponse(msg: ByteArray): Pair<List<java.net.InetAddress>, Int>? {
             val v4 = parseDnsOutcome(msg, 1)
@@ -823,10 +931,7 @@ class DataSaverInterceptor : okhttp3.Interceptor {
     @Volatile
     var allowHttpProxy: Boolean = false
 
-    private fun isLoopback(host: String): Boolean {
-        val h = host.lowercase(java.util.Locale.ROOT)
-        return h == "localhost" || h.startsWith("127.") || h == "::1"
-    }
+    private fun isLoopback(host: String): Boolean = DynamicDohDns.isLoopbackHost(host)
 
     internal fun buildProxyRequest(req: Request): Request? {
         if (!enabled || req.method != "GET") return null
@@ -909,16 +1014,18 @@ class RateLimitInterceptor(
     private val windows = java.util.concurrent.ConcurrentHashMap<String, HostWindow>()
 
     override fun intercept(chain: okhttp3.Interceptor.Chain): okhttp3.Response {
+        val limit = maxRequests.coerceAtLeast(1)
         val host = chain.request().url.host.lowercase(java.util.Locale.ROOT)
-        if (host == "localhost" || host.startsWith("127.") || host == "::1") {
+        if (DynamicDohDns.isLoopbackHost(host)) {
             return chain.proceed(chain.request())
         }
+        val effWindowMs = windowMs.coerceAtLeast(1L)
+        val windowNs = effWindowMs * 1_000_000L
         if (windows.size > 512) {
-            val cutoff = System.nanoTime() - windowMs * 1_000_000L * 4
-            windows.entries.removeIf { (_, w) -> synchronized(w) { w.timestamps.isEmpty() || w.timestamps.last() < cutoff } }
+            val now = System.nanoTime()
+            windows.entries.removeIf { (_, w) -> synchronized(w) { w.timestamps.isEmpty() || now - w.timestamps.last() > windowNs * 4 } }
         }
         val window = windows.computeIfAbsent(host) { HostWindow() }
-        val windowNs = windowMs * 1_000_000L
         while (true) {
             if (chain.call().isCanceled()) throw java.io.IOException("Canceled")
             val sleepMs = synchronized(window) {
@@ -926,12 +1033,12 @@ class RateLimitInterceptor(
                 while (window.timestamps.isNotEmpty() && now - window.timestamps.first() >= windowNs) {
                     window.timestamps.removeFirst()
                 }
-                if (window.timestamps.size < maxRequests) {
+                if (window.timestamps.size < limit) {
                     window.timestamps.addLast(now)
                     0L
                 } else {
                     val waitNs = windowNs - (now - window.timestamps.first())
-                    ((waitNs + 999_999L) / 1_000_000L).coerceIn(1L, windowMs)
+                    ((waitNs + 999_999L) / 1_000_000L).coerceIn(1L, effWindowMs)
                 }
             }
             if (sleepMs == 0L) break

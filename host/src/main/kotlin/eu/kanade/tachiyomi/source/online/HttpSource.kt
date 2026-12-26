@@ -65,7 +65,7 @@ abstract class HttpSource : CatalogueSource {
         val trimmed = orig.trim()
         val schemeSep = trimmed.indexOf("://")
         val normalized = if (schemeSep >= 0) {
-            val authEnd = trimmed.indexOfAny(charArrayOf('/', '?', '#'), schemeSep + 3)
+            val authEnd = trimmed.indexOfAny(charArrayOf('/', '?', '#', '\\'), schemeSep + 3)
             if (authEnd < 0) trimmed else {
                 val head = trimmed.substring(0, authEnd)
                 val tail = trimmed.substring(authEnd).replace("\\", "/")

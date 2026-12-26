@@ -101,16 +101,19 @@ class LocaleRootAndJsTest {
     @Test
     fun networkHelperBuildAndRateLimiterMatchContract() {
         val dir = java.nio.file.Files.createTempDirectory("yomi-nh-test").toFile()
+        val prevDir = android.content.Context().dataDir
+        val existing = runCatching { Injekt.get<NetworkHelper>() }.getOrNull()
         try {
             android.content.Context.setDataDir(dir)
             val nh = NetworkHelper(Application())
-            Injekt.addSingleton(nh)
+            if (existing == null) Injekt.addSingleton(nh)
             assertEquals(NetworkHelper.USER_AGENT, Injekt.get<NetworkHelper>().defaultUserAgentProvider())
             assertTrue(nh.cloudflareClient === nh.client)
             assertNotEquals("Pixel 9", android.os.Build.MODEL)
             assertFalse(android.webkit.WebSettings.getDefaultUserAgent(Application()).contains("Android 16"))
         } finally {
-            dir.deleteRecursively()
+            android.content.Context.setDataDir(prevDir)
+            if (existing != null) dir.deleteRecursively() else dir.deleteOnExit()
         }
 
         val client = OkHttpClient.Builder()

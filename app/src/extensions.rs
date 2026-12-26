@@ -384,7 +384,7 @@ pub fn install(ext: &Ext, data_dir: &Path) -> Result<PathBuf, String> {
     }
     check_origin_lock(&ext.pkg, &ext.repo_url, &ext.key, data_dir)?;
     let jar = jar_path(data_dir, &ext.pkg, &ext.version)?;
-    if !jar.exists() {
+    if !jar.exists() || jar.with_extension("removed").exists() {
         let bytes = get(&ext.jar_url)?.into_bytes()?;
         write_jar(&jar, &bytes)?;
     }
@@ -428,6 +428,9 @@ pub fn install_local(local: &Local, icon: &str, data_dir: &Path) -> Result<PathB
 }
 
 fn check_origin_lock(pkg: &str, incoming_repo: &str, incoming_key: &str, data_dir: &Path) -> Result<(), String> {
+    if incoming_repo.trim().is_empty() {
+        return Err("Refusing extension install without an originating repo URL.".into());
+    }
     for (p, existing) in installed(data_dir) {
         if p != pkg {
             continue;

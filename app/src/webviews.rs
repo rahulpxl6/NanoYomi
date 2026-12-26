@@ -174,7 +174,8 @@ const BOOTSTRAP: &str = r#"(() => {
     const url = absolute(typeof input === 'string' ? input : (input && input.url) || String(input));
     const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
     const id = newId();
-    const answer = new Promise((resolve) => { pending.set(id, resolve); setTimeout(() => window.__yomiIntercepted(id, null), 60000); });
+    const timer = setTimeout(() => window.__yomiIntercepted(id, null), 60000);
+    const answer = new Promise((resolve) => { pending.set(id, (a) => { clearTimeout(timer); resolve(a); }); });
     post({ t: 'request', id, url, method, main: false });
     return answer.then((a) => {
       if (!a) return fetch0.apply(self, args);
@@ -184,7 +185,8 @@ const BOOTSTRAP: &str = r#"(() => {
   };
   const ask = (url, method) => {
     const id = newId();
-    const answer = new Promise((resolve) => { pending.set(id, resolve); setTimeout(() => window.__yomiIntercepted(id, null), 60000); });
+    const timer = setTimeout(() => window.__yomiIntercepted(id, null), 60000);
+    const answer = new Promise((resolve) => { pending.set(id, (a) => { clearTimeout(timer); resolve(a); }); });
     post({ t: 'request', id, url, method, main: false });
     return answer;
   };
@@ -233,6 +235,16 @@ const BOOTSTRAP: &str = r#"(() => {
   }
 })();"#;
 
+enum CookieQueueItem {
+    Cookies(String, Vec<String>),
+    Notify { view: i64, kind: &'static str, fields: Value },
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static LINUX_WEBVIEW_HOST: RefCell<Option<gpui::WeakEntity<WebViewHost>>> = const { RefCell::new(None) };
+}
+
 pub struct WebViewHost {
     host: Arc<Host>,
     views: HashMap<i64, Rc<wry::WebView>>,
@@ -241,7 +253,7 @@ pub struct WebViewHost {
     /// Cookies the views already had or have handed to the host (bounded LRU to stop echo loops).
     known_cookies: CookieCache,
     cookie_wake: mpsc::UnboundedSender<()>,
-    cookie_tx: mpsc::UnboundedSender<(String, Vec<String>)>,
+    cookie_tx: mpsc::UnboundedSender<CookieQueueItem>,
 }
 
 impl Render for WebViewHost {
@@ -256,7 +268,12 @@ pub fn start(cx: &mut App, host: Arc<Host>) {
     native::start(cx);
     cx.spawn(async move |cx| {
         #[cfg(target_os = "linux")]
-        let linux_host = cx.update(|cx| cx.new(|cx| WebViewHost::new(host.clone(), cx)));
+        let linux_host = cx.update(|cx| {
+            let ent = cx.new(|cx| WebViewHost::new(host.clone(), cx));
+            let weak = ent.downgrade();
+            LINUX_WEBVIEW_HOST.with(|slot| *slot.borrow_mut() = Some(weak));
+            ent
+        });
         #[cfg(not(target_os = "linux"))]
         let mut window: Option<WindowHandle<WebViewHost>> = None;
         while let Some(msg) = requests.next().await {
@@ -267,7 +284,7 @@ pub fn start(cx: &mut App, host: Arc<Host>) {
                 let handle = match window {
                     Some(w) => w,
                     None => {
-                        let host = host.clone();
+                        let host_for_view = host.clone();
                         let opened = cx.update(|cx| {
                             cx.open_window(
                                 WindowOptions {
@@ -286,7 +303,7 @@ pub fn start(cx: &mut App, host: Arc<Host>) {
                                             }
                                             false
                                         });
-                                        WebViewHost::new(host, cx)
+                                        WebViewHost::new(host_for_view, cx)
                                     })
                                 },
                             )
@@ -302,6 +319,12 @@ pub fn start(cx: &mut App, host: Arc<Host>) {
                             Ok(w) => *window.insert(w),
                             Err(e) => {
                                 tracing::error!(target: "webviews", "webview window: {e}");
+                                if msg["wv"].as_str() == Some("intercept")
+                                    && let Some(p) = msg["bodyFile"].as_str()
+                                    && let Some(safe) = safe_intercept_file(host.data_dir(), Path::new(p))
+                                {
+                                    let _ = std::fs::remove_file(safe);
+                                }
                                 continue;
                             }
                         }
@@ -349,35 +372,44 @@ pub fn is_webview_window(cx: &App, id: gpui::WindowId) -> bool {
 
 /// Tears down any open extension WebViews and their host window during application shutdown.
 pub fn shutdown(cx: &mut App) {
-    let handles: Vec<WindowHandle<WebViewHost>> = cx
-        .windows()
-        .into_iter()
-        .filter_map(|w| w.downcast::<WebViewHost>())
-        .collect();
-    for handle in handles {
-        let _ = handle.update(cx, |this, window, _| {
-            this.presented = None;
-            #[cfg(windows)]
-            for (id, wv) in &this.views {
-                native::cleanup(*id);
-                native::clear_isolated_world(wv);
-            }
-            #[cfg(target_os = "macos")]
-            for id in this.views.keys() {
-                native::cleanup(*id);
-            }
-            #[cfg(target_os = "linux")]
-            for (_, wv) in this.views.drain() {
-                native::close(&wv);
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
+    #[cfg(target_os = "linux")]
+    {
+        let weak = LINUX_WEBVIEW_HOST.with(|slot| slot.borrow_mut().take());
+        if let Some(ent) = weak.and_then(|w| w.upgrade()) {
+            ent.update(cx, |this, _| {
+                this.presented = None;
+                for (_, wv) in this.views.drain() {
+                    native::close(&wv);
+                }
+                this.known_cookies.clear();
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let handles: Vec<WindowHandle<WebViewHost>> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<WebViewHost>())
+            .collect();
+        for handle in handles {
+            let _ = handle.update(cx, |this, window, _| {
+                this.presented = None;
+                #[cfg(windows)]
+                for (id, wv) in &this.views {
+                    native::cleanup(*id);
+                    native::clear_isolated_world(wv);
+                }
+                #[cfg(target_os = "macos")]
+                for id in this.views.keys() {
+                    native::cleanup(*id);
+                }
                 this.hide_window();
                 this.views.clear();
-            }
-            this.known_cookies.clear();
-            window.remove_window();
-        });
+                this.known_cookies.clear();
+                window.remove_window();
+            });
+        }
     }
 }
 
@@ -387,6 +419,14 @@ pub fn shutdown(cx: &mut App) {
 pub fn clear_browsing_data(cx: &mut App, data_dir: &Path) -> oneshot::Receiver<Result<String, String>> {
     let (tx, rx) = oneshot::channel();
     let mut live_view: Option<Rc<wry::WebView>> = None;
+    #[cfg(target_os = "linux")]
+    {
+        let ent = LINUX_WEBVIEW_HOST.with(|slot| slot.borrow().as_ref().and_then(|w| w.upgrade()));
+        if let Some(ent) = ent {
+            live_view = ent.read(cx).views.values().next().cloned();
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<WebViewHost>()) {
         let _ = handle.update(cx, |this, _, _| {
             live_view = this.views.values().next().cloned();
@@ -428,6 +468,14 @@ pub fn clear_browsing_data(cx: &mut App, data_dir: &Path) -> oneshot::Receiver<R
 
 /// Clears `WebViewHost`'s cached cookie deduplication table after host and WebView clears both finish.
 pub fn clear_known_cookies(cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    {
+        let ent = LINUX_WEBVIEW_HOST.with(|slot| slot.borrow().as_ref().and_then(|w| w.upgrade()));
+        if let Some(ent) = ent {
+            ent.update(cx, |this, _| this.known_cookies.clear());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<WebViewHost>()) {
         let _ = handle.update(cx, |this, _, _| {
             this.known_cookies.clear();
@@ -440,14 +488,23 @@ impl WebViewHost {
         // Single FIFO cookie-sync loop: wakes on pageFinished / present / unpresent / cancel / destroy.
         // While a view is actively presented (interactive captcha/sign-in), also checks every 2s for JS-set cookies.
         let (cookie_wake, mut wake_rx) = mpsc::unbounded::<()>();
-        let (cookie_tx, mut cookie_rx) = mpsc::unbounded::<(String, Vec<String>)>();
+        let (cookie_tx, mut cookie_rx) = mpsc::unbounded::<CookieQueueItem>();
         let host_tx = host.clone();
         cx.spawn(async move |_, _| {
-            while let Some((url, cookies)) = cookie_rx.next().await {
-                if CLEARING_COOKIES.load(Ordering::Acquire) {
-                    continue;
+            while let Some(item) = cookie_rx.next().await {
+                match item {
+                    CookieQueueItem::Cookies(url, cookies) => {
+                        if CLEARING_COOKIES.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let _ = host_tx.set_cookies(&url, cookies).await;
+                    }
+                    CookieQueueItem::Notify { view, kind, mut fields } => {
+                        fields["wvEvent"] = kind.into();
+                        fields["view"] = view.into();
+                        host_tx.notify(&fields);
+                    }
                 }
-                let _ = host_tx.set_cookies(&url, cookies).await;
             }
         })
         .detach();
@@ -472,11 +529,11 @@ impl WebViewHost {
                     continue;
                 }
                 let Ok(fresh) = this.update(cx, |this: &mut Self, _| this.new_cookies()) else { break };
-                for pair in fresh {
+                for (url, cookies) in fresh {
                     if CLEARING_COOKIES.load(Ordering::Acquire) {
                         break;
                     }
-                    let _ = tx_loop.unbounded_send(pair);
+                    let _ = tx_loop.unbounded_send(CookieQueueItem::Cookies(url, cookies));
                 }
             }
         })
@@ -501,8 +558,8 @@ impl WebViewHost {
             .map(|c| c.to_string())
             .collect();
         if !fresh.is_empty() {
-            // Single FIFO sender guarantees cookies reach the host strictly in order before destroy/presentClosed.
-            let _ = self.cookie_tx.unbounded_send((url, fresh));
+            // Single FIFO sender guarantees cookies reach the host strictly in order before presentClosed.
+            let _ = self.cookie_tx.unbounded_send(CookieQueueItem::Cookies(url, fresh));
         }
     }
 
@@ -545,7 +602,8 @@ impl WebViewHost {
     fn cancel_presented(&mut self) {
         if let Some(view) = self.presented.take() {
             self.sync_view_cookies_now(view);
-            self.event(view, "presentClosed", json!({}));
+            // Queue presentClosed behind the cookie snapshot so the host never receives it early.
+            let _ = self.cookie_tx.unbounded_send(CookieQueueItem::Notify { view, kind: "presentClosed", fields: json!({}) });
         }
         self.hide_window();
     }
@@ -566,6 +624,17 @@ impl WebViewHost {
         let s = |k: &str| msg[k].as_str().unwrap_or_default().to_string();
         let op = s("wv");
         if op == "create" {
+            if let Some(old) = self.views.remove(&view) {
+                if self.presented == Some(view) {
+                    self.presented = None;
+                    native::hide_window(&old);
+                }
+                native::cleanup(view);
+                native::clear_isolated_world(&old);
+                native::stop(&old);
+                #[cfg(target_os = "linux")]
+                native::close(&old);
+            }
             if self.views.len() >= MAX_VIEWS {
                 tracing::warn!(target: "webviews", "refusing view {view}; {MAX_VIEWS} already open");
                 self.event(view, "gone", json!({ "crashed": false }));
@@ -591,6 +660,9 @@ impl WebViewHost {
             return false;
         }
         if op == "cookies" {
+            if CLEARING_COOKIES.load(Ordering::Acquire) {
+                return false;
+            }
             // WebKit's cookie store is shared by every view, so any view will do.
             if let Some(wv) = self.views.values().next() {
                 let url = s("url");
@@ -670,11 +742,8 @@ impl WebViewHost {
                     window.set_window_title("Verify to continue");
                 }
                 native::show_window(wv);
-                #[cfg(target_os = "linux")]
-                {
-                    let host = self.host.clone();
-                    native::present(wv, "Verify to continue", move || host.notify(&json!({ "wvEvent": "presentClosed", "view": view })));
-                }
+                let host = self.host.clone();
+                native::present(wv, "Verify to continue", move || host.notify(&json!({ "wvEvent": "presentClosed", "view": view })));
                 if let Some(window) = window {
                     window.activate_window();
                 }
@@ -921,6 +990,9 @@ pub(crate) mod native {
                 for (_, ctrl) in waiting {
                     unsafe { ctrl.addContentRuleList(&rule) };
                 }
+            } else {
+                // Avoid pinning controllers forever if compilation failed; next set_images(false) retries.
+                PENDING_CONTROLLERS.with(|cell| cell.borrow_mut().clear());
             }
         });
         unsafe {
@@ -977,7 +1049,7 @@ pub(crate) mod native {
             Err(e) => errs.push(e.to_string()),
         }
         let outcome = if errs.is_empty() {
-            Ok("Cleared live WebView cookies (WKWebView manages its own disk cache).".into())
+            Ok("Cleared live WKWebView cookies.".into())
         } else {
             Err(format!("Failed to delete some WebView cookies: {}", errs.join("; ")))
         };
@@ -1076,7 +1148,8 @@ pub(crate) mod native {
             let mute_sel = objc2::sel!(_setPageMuted:);
             let can_mute: bool = objc2::msg_send![&*wk, respondsToSelector: mute_sel];
             if can_mute {
-                let _: () = objc2::msg_send![&*wk, _setPageMuted: true];
+                // _WKMediaMutedState is NSUInteger (_WKMediaAudioMuted = 1), not BOOL.
+                let _: () = objc2::msg_send![&*wk, _setPageMuted: 1usize];
             }
         }
     }
@@ -1520,6 +1593,10 @@ pub(crate) mod native {
                 fail_pending_world(key);
                 return Ok(());
             };
+            let still_live = ISOLATED_WORLDS.with(|worlds| worlds.borrow().contains_key(&key));
+            if !still_live {
+                return Ok(());
+            }
             let params = serde_json::json!({ "frameId": frame_id, "worldName": "kuroyomi" }).to_string();
             let wv_eval = wv_for_world.clone();
             let create_handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |err, raw| {
@@ -1825,7 +1902,13 @@ pub(crate) mod native {
         let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
         window.add(&vbox);
         window.show_all();
-        let wv = b.build_gtk(&vbox)?;
+        let wv = match b.build_gtk(&vbox) {
+            Ok(wv) => wv,
+            Err(e) => {
+                unsafe { window.destroy() };
+                return Err(e);
+            }
+        };
         let win_key = window.as_ptr() as usize;
         let inserted = GTK_WINDOWS.with(|set| set.borrow_mut().insert(win_key));
         if inserted {
@@ -1931,7 +2014,7 @@ pub(crate) mod native {
             Err(e) => errs.push(e.to_string()),
         }
         let outcome = if errs.is_empty() {
-            Ok("Cleared live WebView cookies (WKWebView manages its own disk cache).".into())
+            Ok("Cleared live WebKitGTK cookies.".into())
         } else {
             Err(format!("Failed to delete some WebView cookies: {}", errs.join("; ")))
         };

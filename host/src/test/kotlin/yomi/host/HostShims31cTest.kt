@@ -352,16 +352,19 @@ class HostShims31cTest {
 
             val pool = Executors.newFixedThreadPool(3)
             val latch = CountDownLatch(3)
-            repeat(3) { i ->
-                pool.submit {
-                    WebViews.enqueueBridgeCall(view) {
-                        WebViews.callInterface(view, "b", "slow", listOf(JsonPrimitive("s$i")))
-                        latch.countDown()
+            try {
+                repeat(3) { i ->
+                    pool.submit {
+                        WebViews.enqueueBridgeCall(view) {
+                            WebViews.callInterface(view, "b", "slow", listOf(JsonPrimitive("s$i")))
+                            latch.countDown()
+                        }
                     }
                 }
+                assertTrue(latch.await(5, TimeUnit.SECONDS))
+            } finally {
+                pool.shutdownNow()
             }
-            assertTrue(latch.await(5, TimeUnit.SECONDS))
-            pool.shutdownNow()
             assertEquals(1, maxConcurrent.get())
             assertTrue(log.contains("int:42"))
             assertTrue(log.contains("str:hello"))
@@ -379,64 +382,66 @@ class HostShims31cTest {
     fun filePreferencesAndContextHandleSetsOrderErrorsCollisionsAndReset() {
         val dir1 = Files.createTempDirectory("prefs-1").toFile()
         val dir2 = Files.createTempDirectory("prefs-2").toFile()
-        Context.setDataDir(dir1)
-        val ctx = Context()
-        val p1 = ctx.getSharedPreferences("source_123", Context.MODE_PRIVATE)
-        assertTrue(
-            p1.edit()
-                .putString("a", "old")
-                .putString("b", "keep")
-                .putStringSet("empty_item", setOf(""))
-                .putStringSet("delim", setOf("x\u001fy", "p,1:q", ""))
-                .commit(),
-        )
-        assertTrue(
-            p1.edit()
-                .putString("a", "new")
-                .remove("a") // clear -> removes -> puts: puts win per Android Editor contract
-                .clear()
-                .putString("c", "after_clear")
-                .commit(),
-        )
-        assertNull(p1.getString("b", null))
-        assertEquals("after_clear", p1.getString("c", null))
-        assertEquals(setOf(""), p1.edit().putStringSet("empty_item", setOf("")).let { it.commit(); p1.getStringSet("empty_item", emptySet()) })
-        assertEquals(setOf("x\u001fy", "p,1:q", ""), p1.edit().putStringSet("delim", setOf("x\u001fy", "p,1:q", "")).let { it.commit(); p1.getStringSet("delim", emptySet()) })
+        try {
+            Context.setDataDir(dir1)
+            val ctx = Context()
+            val p1 = ctx.getSharedPreferences("source_123", Context.MODE_PRIVATE)
+            assertTrue(
+                p1.edit()
+                    .putString("a", "old")
+                    .putString("b", "keep")
+                    .putStringSet("empty_item", setOf(""))
+                    .putStringSet("delim", setOf("x\u001fy", "p,1:q", ""))
+                    .commit(),
+            )
+            assertTrue(
+                p1.edit()
+                    .putString("a", "new")
+                    .remove("a") // clear -> removes -> puts: puts win per Android Editor contract
+                    .clear()
+                    .putString("c", "after_clear")
+                    .commit(),
+            )
+            assertNull(p1.getString("b", null))
+            assertEquals("after_clear", p1.getString("c", null))
+            assertEquals(setOf(""), p1.edit().putStringSet("empty_item", setOf("")).let { it.commit(); p1.getStringSet("empty_item", emptySet()) })
+            assertEquals(setOf("x\u001fy", "p,1:q", ""), p1.edit().putStringSet("delim", setOf("x\u001fy", "p,1:q", "")).let { it.commit(); p1.getStringSet("delim", emptySet()) })
 
-        // Verify reload from disk + legacy S: + invalid charAt(1) + int overflow skipped.
-        val rawFile = File(dir1, "prefs/source_123.properties")
-        rawFile.appendText("\nbad=sXignored\noverflow=L:1,2147483647:abc\nlegacy=S:one\u001ftwo\n")
-        Context.setDataDir(dir1) // resets PREFS cache and reloads from disk
-        val reloaded = ctx.getSharedPreferences("source_123", Context.MODE_PRIVATE)
-        assertEquals("after_clear", reloaded.getString("c", null))
-        assertEquals(setOf(""), reloaded.getStringSet("empty_item", emptySet()))
-        assertEquals(setOf("x\u001fy", "p,1:q", ""), reloaded.getStringSet("delim", emptySet()))
-        assertNull(reloaded.getString("bad", null))
-        assertNull(reloaded.getStringSet("overflow", null))
-        assertEquals(setOf("one", "two"), reloaded.getStringSet("legacy", emptySet()))
+            // Verify reload from disk + legacy S: + invalid charAt(1) + int overflow skipped.
+            val rawFile = File(dir1, "prefs/source_123.properties")
+            rawFile.appendText("\nbad=sXignored\noverflow=L:1,2147483647:abc\nlegacy=S:one\u001ftwo\n")
+            Context.setDataDir(dir1) // resets PREFS cache and reloads from disk
+            val reloaded = ctx.getSharedPreferences("source_123", Context.MODE_PRIVATE)
+            assertEquals("after_clear", reloaded.getString("c", null))
+            assertEquals(setOf(""), reloaded.getStringSet("empty_item", emptySet()))
+            assertEquals(setOf("x\u001fy", "p,1:q", ""), reloaded.getStringSet("delim", emptySet()))
+            assertNull(reloaded.getString("bad", null))
+            assertNull(reloaded.getStringSet("overflow", null))
+            assertEquals(setOf("one", "two"), reloaded.getStringSet("legacy", emptySet()))
 
-        // setDataDir switches cleanly to dir2 (doesn't reuse dir1 instance).
-        Context.setDataDir(dir2)
-        val p2 = ctx.getSharedPreferences("source_123", Context.MODE_PRIVATE)
-        assertNull(p2.getString("c", null))
+            // setDataDir switches cleanly to dir2 (doesn't reuse dir1 instance).
+            Context.setDataDir(dir2)
+            val p2 = ctx.getSharedPreferences("source_123", Context.MODE_PRIVATE)
+            assertNull(p2.getString("c", null))
 
-        // Context.safe collision freedom + case/reserved/readable simple names.
-        val safeMethod = Context::class.java.getDeclaredMethod("safe", String::class.java).apply { isAccessible = true }
-        val safe = { s: String -> safeMethod.invoke(null, s) as String }
-        assertEquals("source_12345", safe("source_12345"))
-        assertNotEquals(safe("a/b"), safe("a:b"))
-        assertNotEquals(safe("a/b"), safe("a_b"))
-        assertNotEquals(safe("Foo"), safe("foo"))
-        assertFalse(safe("CON").equals("con", ignoreCase = true))
+            // Context.safe collision freedom + case/reserved/readable simple names.
+            val safeMethod = Context::class.java.getDeclaredMethod("safe", String::class.java).apply { isAccessible = true }
+            val safe = { s: String -> safeMethod.invoke(null, s) as String }
+            assertEquals("source_12345", safe("source_12345"))
+            assertNotEquals(safe("a/b"), safe("a:b"))
+            assertNotEquals(safe("a/b"), safe("a_b"))
+            assertNotEquals(safe("Foo"), safe("foo"))
+            assertFalse(safe("CON").equals("con", ignoreCase = true))
 
-        // commit() returns false and keeps in-memory state when save target is a directory.
-        val blockingDir = File(dir2, "prefs/blocked.properties").apply { mkdirs() }
-        val blockedPrefs = ctx.getSharedPreferences("blocked", Context.MODE_PRIVATE)
-        assertFalse(blockedPrefs.edit().putString("k", "v").commit())
-        assertNull(blockedPrefs.getString("k", null))
-        assertTrue(blockingDir.isDirectory)
-
-        dir1.deleteRecursively()
-        dir2.deleteRecursively()
+            // commit() returns false and keeps in-memory state when save target is a directory.
+            val blockingDir = File(dir2, "prefs/blocked.properties").apply { mkdirs() }
+            val blockedPrefs = ctx.getSharedPreferences("blocked", Context.MODE_PRIVATE)
+            assertFalse(blockedPrefs.edit().putString("k", "v").commit())
+            assertNull(blockedPrefs.getString("k", null))
+            assertTrue(blockingDir.isDirectory)
+        } finally {
+            dir1.deleteRecursively()
+            dir2.deleteRecursively()
+        }
     }
 }

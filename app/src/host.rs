@@ -252,6 +252,7 @@ struct ReplayState {
     mangadex_auth: Option<(u64, Value)>,
     /// Per-host `setUserAgent` overrides (`host -> (seq, payload)`).
     user_agents: HashMap<String, (u64, Value)>,
+    user_agents_cleared_seq: u64,
     /// Per-host `browserOnly` marks (`host -> (seq, payload)`).
     browser_only: HashMap<String, (u64, Value)>,
     browser_only_cleared_seq: u64,
@@ -572,7 +573,8 @@ fn attach_io_threads(
             let text = String::from_utf8_lossy(&line);
             let trimmed = text.trim_end();
             if !trimmed.is_empty() {
-                tracing::warn!(target: "host", "{trimmed}");
+                let short = trimmed.char_indices().nth(MAX_NON_JSON_LOG_CHARS).map_or(trimmed, |(i, _)| &trimmed[..i]);
+                tracing::warn!(target: "host", "{}", crate::net::redact_log(short));
             }
             line.clear();
         }
@@ -585,13 +587,23 @@ fn attach_io_threads(
             fail_all_pending(&inner.pending, "extension host exited");
             return;
         }
-        let status = inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .filter(|live| live.generation == generation)
-            .and_then(|live| live.child.try_wait().ok().flatten());
+        // Take the dead LiveProcess out of `state` *before* draining `pending` so no concurrent
+        // call_inner can register into `pending` against a dead generation during backoff or pause.
+        let dead = {
+            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.as_ref().is_some_and(|live| live.generation == generation) {
+                st.take()
+            } else {
+                None
+            }
+        };
+        let status = if let Some(mut d) = dead {
+            d.stdin.close();
+            let _ = d.child.kill();
+            d.child.wait().ok()
+        } else {
+            None
+        };
         tracing::warn!(target: "host", "Extension host exited unexpectedly (gen={generation}, status={status:?}).");
         fail_all_pending(&inner.pending, "extension host exited unexpectedly; restarting");
         maybe_respawn(inner, generation);
@@ -604,7 +616,7 @@ fn fail_all_pending(pending: &Pending, reason: &str) {
     }
 }
 
-fn maybe_respawn(inner: Arc<HostInner>, dead_gen: u64) {
+fn maybe_respawn(inner: Arc<HostInner>, _dead_gen: u64) {
     if !inner.auto_restart.load(Ordering::Acquire) || inner.shutting_down.load(Ordering::Acquire) {
         return;
     }
@@ -616,13 +628,8 @@ fn maybe_respawn(inner: Arc<HostInner>, dead_gen: u64) {
         if inner.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        let is_current_dead = inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|p| p.generation == dead_gen);
-        if !is_current_dead {
+        // If another live process is already active, do not respawn over it.
+        if inner.state.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             return;
         }
         let delay_ms = {
@@ -638,6 +645,7 @@ fn maybe_respawn(inner: Arc<HostInner>, dead_gen: u64) {
                     MAX_RESTARTS_IN_WINDOW,
                     RESTART_WINDOW.as_secs()
                 );
+                fail_all_pending(&inner.pending, "extension host auto-restart paused after repeated crashes");
                 return;
             }
             let idx = r.recent_crashes.len().min(RESTART_BACKOFF_MS.len() - 1);
@@ -656,7 +664,6 @@ fn maybe_respawn(inner: Arc<HostInner>, dead_gen: u64) {
         if inner.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        // Reap the dead process before swapping in its replacement.
         if let Some(mut dead) = inner.state.lock().unwrap_or_else(|e| e.into_inner()).take() {
             dead.stdin.close();
             let _ = dead.child.kill();
@@ -667,6 +674,7 @@ fn maybe_respawn(inner: Arc<HostInner>, dead_gen: u64) {
             Ok(p) => p,
             Err(e) => {
                 tracing::error!(target: "host", "Extension host failed to restart: {e}");
+                fail_all_pending(&inner.pending, "extension host failed to restart");
                 return;
             }
         };
@@ -699,7 +707,16 @@ fn replay_host_key(params: &Value) -> String {
     let without_scheme = raw.split_once("://").map_or(raw, |(_, rest)| rest);
     let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or(without_scheme);
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    host_port.to_ascii_lowercase()
+    let host = if let Some(after) = host_port.strip_prefix('[') {
+        after.split_once(']').map_or(after, |(h, _)| h)
+    } else if let Some((h, port)) = host_port.rsplit_once(':')
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        h
+    } else {
+        host_port
+    };
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn record_replay_state(r: &mut ReplayState, op: &str, params: Value, seq: u64) {
@@ -721,7 +738,10 @@ fn record_replay_state(r: &mut ReplayState, op: &str, params: Value, seq: u64) {
         }
         "setUserAgent" => {
             let host = replay_host_key(&params);
-            if !host.is_empty() && r.user_agents.get(&host).is_none_or(|(s, _)| seq >= *s) {
+            if !host.is_empty()
+                && seq > r.user_agents_cleared_seq
+                && r.user_agents.get(&host).is_none_or(|(s, _)| seq >= *s)
+            {
                 r.user_agents.insert(host, (seq, params));
             }
         }
@@ -735,6 +755,9 @@ fn record_replay_state(r: &mut ReplayState, op: &str, params: Value, seq: u64) {
             }
         }
         "clearCookies" => {
+            if seq > r.user_agents_cleared_seq {
+                r.user_agents_cleared_seq = seq;
+            }
             r.user_agents.retain(|_, (s, _)| *s > seq);
             if seq > r.browser_only_cleared_seq {
                 r.browser_only_cleared_seq = seq;
@@ -1078,7 +1101,7 @@ fn aot_fingerprint(host_home: &Path, java_version: &str, gc_kind: &str) -> Strin
             .filter_map(Result::ok)
             .filter_map(|e| {
                 let p = e.path();
-                if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("jar")) {
+                if !p.is_file() || !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("jar")) {
                     return None;
                 }
                 let meta = e.metadata().ok()?;
@@ -1154,12 +1177,24 @@ fn train_aot(plan: &AotPlan) -> std::io::Result<()> {
         return Ok(());
     };
     std::fs::create_dir_all(parent)?;
-    // Clean stale temp files left by previously killed training runs.
+    let my_train_name = plan.train_dir.file_name().unwrap_or_default().to_owned();
+    // Clean stale temp files and orphaned `train-<old_pid>` dirs left by killed training runs.
     if let Ok(entries) = std::fs::read_dir(parent) {
+        let now = std::time::SystemTime::now();
         for entry in entries.flatten() {
             let p = entry.path();
             if p.is_file() && p.extension().is_some_and(|e| e == "tmp") {
                 let _ = std::fs::remove_file(p);
+            } else if p.is_dir()
+                && entry.file_name() != my_train_name
+                && entry.file_name().to_string_lossy().starts_with("train-")
+                && p.metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age > Duration::from_secs(600))
+            {
+                let _ = std::fs::remove_dir_all(p);
             }
         }
     }
@@ -1167,6 +1202,24 @@ fn train_aot(plan: &AotPlan) -> std::io::Result<()> {
     std::fs::create_dir_all(&plan.train_dir)?;
     let tmp_aot = plan.cache_path.with_extension(format!("aot.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&tmp_aot);
+    struct TrainCleanup {
+        train_dir: PathBuf,
+        tmp_aot: PathBuf,
+        keep_tmp: bool,
+    }
+    impl Drop for TrainCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.train_dir);
+            if !self.keep_tmp {
+                let _ = std::fs::remove_file(&self.tmp_aot);
+            }
+        }
+    }
+    let mut cleanup = TrainCleanup {
+        train_dir: plan.train_dir.clone(),
+        tmp_aot: tmp_aot.clone(),
+        keep_tmp: false,
+    };
     let mut cmd = Command::new(&plan.java);
     cmd.args(&plan.base_jvm_args)
         .arg(format!("-XX:AOTCacheOutput={}", tmp_aot.display()))
@@ -1200,13 +1253,12 @@ fn train_aot(plan: &AotPlan) -> std::io::Result<()> {
             String::from_utf8_lossy(&buf).trim().to_owned()
         })
     });
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = writeln!(stdin, "{{\"id\":1,\"op\":\"setCookies\",\"url\":\"https://example.com/\",\"cookies\":[\"a=1\"]}}");
-        let _ = stdin.flush();
-        if let Some(stdout) = child.stdout.take() {
+    let io_thread = match (child.stdin.take(), child.stdout.take()) {
+        (Some(mut stdin), Some(stdout)) => Some(std::thread::spawn(move || {
+            let _ = writeln!(stdin, "{{\"id\":1,\"op\":\"setCookies\",\"url\":\"https://example.com/\",\"cookies\":[\"a=1\"]}}");
+            let _ = stdin.flush();
             let mut r = BufReader::new(stdout);
             let mut buf = Vec::new();
-            // Wait for id=1 reply before shutdown so cookie/network classes are exercised in the AOT profile.
             while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
                 let is_reply1 = serde_json::from_slice::<Value>(&buf)
                     .ok()
@@ -1222,24 +1274,39 @@ fn train_aot(plan: &AotPlan) -> std::io::Result<()> {
             while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
                 buf.clear();
             }
+        })),
+        _ => None,
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        match child.try_wait()? {
+            Some(s) => break s,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                drop(job);
+                let _ = child.wait();
+                if let Some(h) = io_thread {
+                    let _ = h.join();
+                }
+                let _ = stderr_handle.and_then(|h| h.join().ok());
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "AOT training timed out after 60s"));
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
         }
+    };
+    if let Some(h) = io_thread {
+        let _ = h.join();
     }
-    let status = child.wait()?;
     let stderr_tail = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&plan.train_dir);
     if !status.success() || !tmp_aot.is_file() {
-        let _ = std::fs::remove_file(&tmp_aot);
         return Err(std::io::Error::other(format!("training process exited with {status} ({stderr_tail})")));
     }
     let size = std::fs::metadata(&tmp_aot)?.len();
     if size == 0 {
-        let _ = std::fs::remove_file(&tmp_aot);
         return Err(std::io::Error::other("training produced an empty AOT cache"));
     }
-    if let Err(e) = crate::fs_util::rename_retry(&tmp_aot, &plan.cache_path) {
-        let _ = std::fs::remove_file(&tmp_aot);
-        return Err(e);
-    }
+    crate::fs_util::rename_retry(&tmp_aot, &plan.cache_path)?;
+    cleanup.keep_tmp = true;
     if let Err(e) = crate::fs_util::atomic_write(&plan.meta_path, plan.fingerprint.as_bytes()) {
         let _ = std::fs::remove_file(&plan.cache_path);
         return Err(e);
@@ -1284,6 +1351,13 @@ fn read_stdout_line_capped<R: BufRead>(r: &mut R, buf: &mut Vec<u8>) -> Result<O
     }
 }
 
+fn extract_prefix_id(prefix: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(&prefix[..prefix.len().min(256)]).ok()?;
+    let rest = text.trim_start().strip_prefix('{')?.trim_start().strip_prefix("\"id\"")?.trim_start().strip_prefix(':')?.trim_start();
+    let end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if end == 0 { None } else { rest[..end].parse::<u64>().ok() }
+}
+
 fn read_stdout_loop<R: std::io::Read>(
     stdout: R,
     wv_tx: &futures::channel::mpsc::UnboundedSender<Value>,
@@ -1295,6 +1369,11 @@ fn read_stdout_loop<R: std::io::Read>(
     while let Ok(Some(overflow)) = read_stdout_line_capped(&mut r, &mut buf) {
         if overflow {
             tracing::warn!(target: "host", "discarded oversized stdout line (>{MAX_STDOUT_LINE_BYTES} bytes) from extension host");
+            if let Some(id) = extract_prefix_id(&buf)
+                && let Some(tx) = reader_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id)
+            {
+                let _ = tx.send(Err(HostError::Failed(format!("extension host reply exceeded {MAX_STDOUT_LINE_BYTES}-byte limit"))));
+            }
             continue;
         }
         let line = String::from_utf8_lossy(&buf);
@@ -1497,7 +1576,7 @@ mod tests {
         record_replay_state(&mut r, "setUserAgent", json!({"url": "https://Example.COM/ch1", "userAgent": "UA-new"}), 4);
         record_replay_state(&mut r, "setUserAgent", json!({"url": "https://example.com/ch2", "userAgent": "UA-old"}), 2);
         assert_eq!(r.user_agents["example.com"].1["userAgent"], "UA-new");
-        record_replay_state(&mut r, "browserOnly", json!({"url": "https://Cf.Example.COM/x"}), 6);
+        record_replay_state(&mut r, "browserOnly", json!({"url": "https://Cf.Example.COM:443/x"}), 6);
         assert!(r.browser_only.contains_key("cf.example.com"));
         record_replay_state(&mut r, "resetBrowserOnly", json!({}), 7);
         assert!(r.browser_only.is_empty());
@@ -1505,13 +1584,19 @@ mod tests {
         record_replay_state(&mut r, "clearCookies", json!({}), 9);
         assert!(r.browser_only.is_empty());
         assert!(r.user_agents.is_empty());
-        // Out-of-order stale browserOnly (seq < 9) must not resurrect after clearCookies.
+        // Out-of-order stale browserOnly/setUserAgent (seq < 9) must not resurrect after clearCookies.
         record_replay_state(&mut r, "browserOnly", json!({"url": "https://stale.example.com/x"}), 8);
+        record_replay_state(&mut r, "setUserAgent", json!({"url": "https://stale.example.com/", "userAgent": "UA-stale"}), 8);
         assert!(r.browser_only.is_empty());
+        assert!(r.user_agents.is_empty());
         record_replay_state(&mut r, "browserOnly", json!({"url": "https://fresh.example.com/x"}), 11);
         assert!(r.browser_only.contains_key("fresh.example.com"));
-        record_replay_state(&mut r, "setUserAgent", json!({"url": "https://post-clear.example.com/", "userAgent": "UA-after"}), 10);
+        record_replay_state(&mut r, "setUserAgent", json!({"url": "https://post-clear.example.com:443/", "userAgent": "UA-after"}), 10);
         assert_eq!(r.user_agents["post-clear.example.com"].1["userAgent"], "UA-after");
+        assert_eq!(replay_host_key(&json!({"url": "https://[::1]:8080/foo"})), "::1");
+        assert_eq!(replay_host_key(&json!({"url": "https://Example.COM.:443/"})), "example.com");
+        assert_eq!(extract_prefix_id(br#"{"id":42,"result":"huge..."#), Some(42));
+        assert_eq!(extract_prefix_id(br#"{"result":"no-id"}"#), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

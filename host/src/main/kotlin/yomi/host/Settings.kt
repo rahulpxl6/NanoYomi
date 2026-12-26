@@ -110,7 +110,12 @@ fun settingsOf(source: Source): JsonElement {
             put("summary", summary)
             put("enabled", entry.isEffectivelyEnabled())
             if (entry.category != null) put("category", entry.category)
-            if (pref.hostClickListener() != null) put("clickable", true)
+            val isPlainClickable = pref !is TwoStatePreference &&
+                pref !is ListPreference &&
+                pref !is MultiSelectListPreference &&
+                pref !is EditTextPreference &&
+                pref !is SeekBarPreference
+            if (isPlainClickable && pref.hostClickListener() != null) put("clickable", true)
             when (pref) {
                 is TwoStatePreference -> {
                     put("type", "switch")
@@ -175,7 +180,7 @@ fun setSetting(source: Source, key: String, value: JsonElement): JsonElement {
         is MultiSelectListPreference -> {
             val arr = value as? JsonArray ?: throw IllegalArgumentException("expected array")
             val chosen = arr.map {
-                (it as? JsonPrimitive)?.takeIf { p -> p !is JsonNull }?.contentOrNull
+                (it as? JsonPrimitive)?.takeIf { p -> p !is JsonNull && p.isString }?.contentOrNull
                     ?: throw IllegalArgumentException("expected string array")
             }.toSet()
             val allowed = pref.entryValues.mapNotNull { it?.toString() }.toSet()
@@ -185,7 +190,7 @@ fun setSetting(source: Source, key: String, value: JsonElement): JsonElement {
             chosen
         }
         is ListPreference -> {
-            val str = if (value is JsonNull) "" else prim?.contentOrNull
+            val str = if (value is JsonNull) "" else prim?.takeIf { it.isString }?.contentOrNull
                 ?: throw IllegalArgumentException("expected string")
             val allowed = pref.entryValues.mapNotNull { it?.toString() }
             if (allowed.isNotEmpty() && str !in allowed) {
@@ -200,34 +205,34 @@ fun setSetting(source: Source, key: String, value: JsonElement): JsonElement {
             }
             num
         }
-        else -> if (value is JsonNull) "" else prim?.contentOrNull ?: throw IllegalArgumentException("expected string")
+        else -> if (value is JsonNull) "" else prim?.takeIf { it.isString }?.contentOrNull ?: throw IllegalArgumentException("expected string")
     }
     // An extension can refuse a value, as on Android.
     if (pref.hostChangeListener()?.onPreferenceChange(pref, newValue) == false) return JsonPrimitive(false)
     val edit = store.edit()
+    when (newValue) {
+        is Boolean -> edit.putBoolean(key, newValue)
+        is Int -> edit.putInt(key, newValue)
+        is Set<*> -> {
+            @Suppress("UNCHECKED_CAST")
+            edit.putStringSet(key, newValue as Set<String>)
+        }
+        else -> edit.putString(key, newValue.toString())
+    }
+    if (!edit.commit()) {
+        return JsonPrimitive(false)
+    }
     @Suppress("UNCHECKED_CAST")
     when (newValue) {
-        is Boolean -> {
-            edit.putBoolean(key, newValue)
-            (pref as TwoStatePreference).isChecked = newValue
-        }
-        is Int -> {
-            edit.putInt(key, newValue)
-            (pref as SeekBarPreference).value = newValue
-        }
-        is Set<*> -> {
-            val set = newValue as Set<String>
-            edit.putStringSet(key, set)
-            (pref as MultiSelectListPreference).values = set
-        }
+        is Boolean -> (pref as TwoStatePreference).isChecked = newValue
+        is Int -> (pref as SeekBarPreference).value = newValue
+        is Set<*> -> (pref as MultiSelectListPreference).values = newValue as Set<String>
         else -> {
             val s = newValue.toString()
-            edit.putString(key, s)
             if (pref is ListPreference) pref.value = s
             else if (pref is EditTextPreference) pref.text = s
         }
     }
-    edit.apply()
     return buildJsonObject {
         put("enabled", buildJsonObject { entries.forEach { e -> e.pref.key?.let { put(it, e.isEffectivelyEnabled()) } } })
     }

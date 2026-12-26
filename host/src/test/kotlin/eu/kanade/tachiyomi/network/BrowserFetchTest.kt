@@ -228,6 +228,27 @@ class BrowserFetchTest {
         now.addAndGet(6_000L)
         assertEquals(1, BrowserFetch.evictIdle())
         assertTrue(sess.destroyed)
+
+        // Duplicate start() is ignored (does not leak extra temp file), and clear() skips active body files.
+        BrowserFetch.sessionFactory = { _, origin ->
+            FakeSession(origin) { id, _ ->
+                BrowserFetch.Bridge().start(id, 200, """[["content-type","text/plain"]]""")
+                BrowserFetch.Bridge().start(id, 500, """[["content-type","text/plain"]]""")
+                BrowserFetch.Bridge().chunk(id, Base64.getEncoder().encodeToString("first-start".toByteArray()))
+                BrowserFetch.Bridge().end(id)
+            }
+        }
+        val res = BrowserFetch.fetch(Request.Builder().url("https://dup.test/").build())
+        try {
+            assertEquals(200, res.code)
+            assertEquals(1, BrowserFetch.cacheDir().listFiles()?.size ?: 0)
+            BrowserFetch.clear()
+            assertEquals(1, BrowserFetch.cacheDir().listFiles()?.size ?: 0, "unopened active body file must survive clear()")
+            assertEquals("first-start", res.body.string())
+        } finally {
+            res.close()
+        }
+        assertEquals(0, BrowserFetch.cacheDir().listFiles()?.size ?: 0)
         assertTrue(BROWSER_FETCH_PASSED_JS.contains("/^https?:/.test(location.href"))
         assertTrue(BrowserFetch.script(BrowserFetch.PreparedRequest(1, "https://a.test", "GET", "{}", null, null)).contains("getReader"))
     }

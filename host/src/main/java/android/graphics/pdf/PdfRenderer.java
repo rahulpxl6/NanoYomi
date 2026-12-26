@@ -3,7 +3,7 @@ package android.graphics.pdf;
 /** Rendering PDF pages needs a PDF engine the host doesn't ship, so opening one says so. */
 public final class PdfRenderer implements AutoCloseable {
     public PdfRenderer(android.os.ParcelFileDescriptor input) throws java.io.IOException {
-        throw new java.io.IOException("PDF pages aren't supported in Nano yet");
+        throw new java.io.IOException("PDF pages aren't supported in KuroYomi yet");
     }
     public int getPageCount() { return 0; }
     public Page openPage(int index) { throw new IllegalStateException("no PDF open"); }

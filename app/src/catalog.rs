@@ -996,7 +996,7 @@ impl Render for Catalog {
             };
             let mut seen_installed_rows: HashSet<(String, Option<String>)> = HashSet::new();
             let mut matched_installed_pkgs: HashSet<String> = HashSet::new();
-            let mut disabled_site_pkgs: HashSet<String> = HashSet::new();
+            let mut known_origin_pkgs: HashSet<String> = HashSet::new();
             self.installed.clear();
             self.available.clear();
             for r in &self.expanded {
@@ -1006,6 +1006,7 @@ impl Render for Catalog {
                     if origin.is_some_and(|o| o != r.repo_url) {
                         continue;
                     }
+                    known_origin_pkgs.insert(r.pkg.clone());
                     if is_on(r) {
                         if seen_installed_rows.insert((r.pkg.clone(), r.site.clone())) {
                             matched_installed_pkgs.insert(r.pkg.clone());
@@ -1013,8 +1014,7 @@ impl Render for Catalog {
                                 self.installed.push(r.clone());
                             }
                         }
-                    } else if matches(r) && origin.is_none_or(|o| o == r.repo_url) {
-                        disabled_site_pkgs.insert(r.pkg.clone());
+                    } else if matches(r) {
                         self.available.push(r.clone());
                     }
                 } else if matches(r) {
@@ -1026,7 +1026,7 @@ impl Render for Catalog {
                 .iter()
                 .filter(|p| {
                     !matched_installed_pkgs.contains(*p)
-                        && !disabled_site_pkgs.contains(*p)
+                        && !known_origin_pkgs.contains(*p)
                         && (!self.known_pkgs.contains(*p) || registry.origins.contains_key(*p))
                 })
                 .collect();

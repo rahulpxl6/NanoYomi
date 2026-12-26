@@ -43,9 +43,14 @@ class SettingsTest {
 
     @Test
     fun savingAnOptionReportsWhichOthersItEnabledOrDisabled() {
-        Context.setDataDir(Files.createTempDirectory("settings-test").toFile())
-        val source = Dependent()
-        assertTrue(enabled(setSetting(source, "merge", JsonPrimitive(true)), "official"))
-        assertFalse(enabled(setSetting(source, "merge", JsonPrimitive(false)), "official"))
+        val dir = Files.createTempDirectory("settings-test").toFile()
+        try {
+            Context.setDataDir(dir)
+            val source = Dependent()
+            assertTrue(enabled(setSetting(source, "merge", JsonPrimitive(true)), "official"))
+            assertFalse(enabled(setSetting(source, "merge", JsonPrimitive(false)), "official"))
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

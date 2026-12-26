@@ -239,30 +239,34 @@ class HostShims31dTest {
 
         HandlerThread ht = new HandlerThread("test-looper");
         ht.start();
-        Looper looper = ht.getLooper();
-        assertNotNull(looper);
-        Handler h = new Handler(looper);
+        try {
+            Looper looper = ht.getLooper();
+            assertNotNull(looper);
+            Handler h = new Handler(looper);
 
-        AtomicInteger kept = new AtomicInteger();
-        AtomicInteger removed = new AtomicInteger();
-        Object tokA = new Object();
-        Object tokB = new Object();
-        CountDownLatch done = new CountDownLatch(1);
-        Runnable farTask = () -> {};
-        assertTrue(h.postDelayed(farTask, Long.MAX_VALUE)); // must not overflow to negative
-        h.postDelayed(removed::incrementAndGet, tokA, 50L);
-        h.postDelayed(kept::incrementAndGet, tokB, 50L);
-        h.removeCallbacksAndMessages(tokA);
-        h.postDelayed(done::countDown, 120L);
-        assertTrue(done.await(3, TimeUnit.SECONDS));
-        assertEquals(0, removed.get());
-        assertEquals(1, kept.get());
-        assertTrue(h.hasCallbacks(farTask));
+            AtomicInteger kept = new AtomicInteger();
+            AtomicInteger removed = new AtomicInteger();
+            Object tokA = new Object();
+            Object tokB = new Object();
+            CountDownLatch done = new CountDownLatch(1);
+            Runnable farTask = () -> {};
+            assertTrue(h.postDelayed(farTask, Long.MAX_VALUE)); // must not overflow to negative
+            h.postDelayed(removed::incrementAndGet, tokA, 50L);
+            h.postDelayed(kept::incrementAndGet, tokB, 50L);
+            h.removeCallbacksAndMessages(tokA);
+            h.postDelayed(done::countDown, 120L);
+            assertTrue(done.await(3, TimeUnit.SECONDS));
+            assertEquals(0, removed.get());
+            assertEquals(1, kept.get());
+            assertTrue(h.hasCallbacks(farTask));
 
-        // quitSafely() drops far-future delayed tasks immediately instead of hanging forever.
-        assertTrue(ht.quitSafely());
-        ht.join(2_000L);
-        assertFalse(ht.isAlive());
+            // quitSafely() drops far-future delayed tasks immediately instead of hanging forever.
+            assertTrue(ht.quitSafely());
+            ht.join(2_000L);
+            assertFalse(ht.isAlive());
+        } finally {
+            ht.quit();
+        }
     }
 
     @Test
@@ -304,15 +308,18 @@ class HostShims31dTest {
         assertEquals(valid, b.getStringArrayList("list"));
 
         File missing = File.createTempFile("pfd-miss", ".bin");
-        assertTrue(missing.delete());
-        assertThrows(FileNotFoundException.class, () -> ParcelFileDescriptor.open(missing, ParcelFileDescriptor.MODE_READ_WRITE));
-        ParcelFileDescriptor pfdClosed;
-        try (ParcelFileDescriptor pfd = ParcelFileDescriptor.open(missing, ParcelFileDescriptor.MODE_READ_WRITE | ParcelFileDescriptor.MODE_CREATE)) {
-            assertEquals(missing, ParcelFileDescriptor.fileOf(pfd.getFd()));
-            pfdClosed = pfd;
+        try {
+            assertTrue(missing.delete());
+            assertThrows(FileNotFoundException.class, () -> ParcelFileDescriptor.open(missing, ParcelFileDescriptor.MODE_READ_WRITE));
+            ParcelFileDescriptor pfdClosed;
+            try (ParcelFileDescriptor pfd = ParcelFileDescriptor.open(missing, ParcelFileDescriptor.MODE_READ_WRITE | ParcelFileDescriptor.MODE_CREATE)) {
+                assertEquals(missing, ParcelFileDescriptor.fileOf(pfd.getFd()));
+                pfdClosed = pfd;
+            }
+            assertThrows(IllegalStateException.class, pfdClosed::getFd);
+        } finally {
+            missing.delete();
         }
-        assertThrows(IllegalStateException.class, pfdClosed::getFd);
-        missing.delete();
 
         assertEquals("a\nb\nc", Html.fromHtml("<p>a</p>\n<p>b<br>c</p>", Html.FROM_HTML_MODE_LEGACY).toString());
         assertEquals("a\n\nb", Html.fromHtml("a<br><br>b", Html.FROM_HTML_MODE_LEGACY).toString());

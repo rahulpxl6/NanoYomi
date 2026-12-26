@@ -140,6 +140,7 @@ object BrowserFetch {
                 if (f == null) {
                     FetchResult.Error("BrowserFetch finished without response start")
                 } else {
+                    activeBodyFiles += f
                     FetchResult.Ok(status, headersJson, f, written)
                 }
             }
@@ -177,6 +178,8 @@ object BrowserFetch {
     private val sessionsLock = Any()
     private val sessions = LinkedHashMap<String, ViewHandle>()
     private val creatingOrigins = HashSet<String>()
+    private var clearGen = 0L
+    private val activeBodyFiles = ConcurrentHashMap.newKeySet<File>()
     private val sweeperRunning = AtomicBoolean(false)
     private val replies = ConcurrentHashMap<Int, PendingTransfer>()
     private val nextId = AtomicInteger(1)
@@ -215,19 +218,24 @@ object BrowserFetch {
 
     fun hosts(): List<String> = hosts.sorted()
 
-    /** Closes all live browser-fetch views, cancels in-flight transfers, deletes temp files, and clears registered hosts. */
+    /** Closes all live browser-fetch views, cancels in-flight transfers, deletes orphan temp files, and clears registered hosts. */
     fun clear(): Int {
         val removedHosts = hosts.size
         hosts.clear()
         val toDestroy: List<ViewHandle>
         synchronized(sessionsLock) {
+            clearGen += 1
             toDestroy = sessions.values.toList()
             sessions.clear()
         }
         replies.values.forEach { it.cancel("Browser fetch sessions were reset") }
         replies.clear()
         toDestroy.forEach { runCatching { it.destroy() } }
-        runCatching { cacheDir().listFiles()?.forEach { it.delete() } }
+        runCatching {
+            cacheDir().listFiles()?.forEach { f ->
+                if (f !in activeBodyFiles) f.delete()
+            }
+        }
         return removedHosts + toDestroy.size
     }
 
@@ -289,10 +297,12 @@ object BrowserFetch {
         !session.isDestroyed() && synchronized(sessionsLock) { sessions[origin] === session }
 
     private fun acquireSession(host: String, origin: String): ViewHandle {
-        val now = clock()
         val toDestroy = mutableListOf<ViewHandle>()
         while (true) {
+            val now = clock()
             var shouldCreate = false
+            var genAtStart = 0L
+            var tooMany = false
             val existing = synchronized(sessionsLock) {
                 val expired = sessions.entries.iterator()
                 while (expired.hasNext()) {
@@ -313,19 +323,25 @@ object BrowserFetch {
                     val victim = sessions.entries
                         .filter { it.value.activeRequests == 0 }
                         .minByOrNull { it.value.lastUsedMs }
-                        ?: throw IOException("Too many active browser-fetch sessions (limit $maxSessions)")
+                    if (victim == null) {
+                        tooMany = true
+                        return@synchronized null
+                    }
                     toDestroy += victim.value
                     sessions.remove(victim.key)
                 }
                 creatingOrigins += origin
+                genAtStart = clearGen
                 shouldCreate = true
                 null
             }
+            // Destroy expired/evicted sessions even if throwing "Too many active...".
             toDestroy.forEach { s ->
                 cancelTransfersFor(s.origin, "Browser fetch session evicted")
                 runCatching { s.destroy() }
             }
             toDestroy.clear()
+            if (tooMany) throw IOException("Too many active browser-fetch sessions (limit $maxSessions)")
             if (existing != null) return existing
             if (!shouldCreate) {
                 Thread.sleep(25)
@@ -337,8 +353,13 @@ object BrowserFetch {
                 synchronized(sessionsLock) { creatingOrigins.remove(origin) }
                 throw e
             }
+            var clearedDuringCreate = false
             val winner = synchronized(sessionsLock) {
                 creatingOrigins.remove(origin)
+                if (clearGen != genAtStart) {
+                    clearedDuringCreate = true
+                    return@synchronized null
+                }
                 sessions[origin]?.let {
                     it.beginRequest(clock())
                     return@synchronized it
@@ -346,6 +367,10 @@ object BrowserFetch {
                 created.beginRequest(clock())
                 sessions[origin] = created
                 created
+            }
+            if (clearedDuringCreate || winner == null) {
+                runCatching { created.destroy() }
+                throw IOException("Browser fetch sessions were reset during initialization")
             }
             if (winner !== created) runCatching { created.destroy() }
             ensureSweeper()
@@ -409,7 +434,12 @@ object BrowserFetch {
 
         @JavascriptInterface
         fun end(id: Int) {
-            replies.remove(id)?.finish()
+            val transfer = replies[id] ?: return
+            try {
+                transfer.finish()
+            } finally {
+                replies.remove(id, transfer)
+            }
         }
 
         @JavascriptInterface
@@ -424,6 +454,7 @@ object BrowserFetch {
         val ready = CompletableFuture<Unit>()
         private val destroyed = AtomicBoolean(false)
         private val active = AtomicInteger(0)
+        @Volatile private var activeDialog: android.app.Dialog? = null
         @Volatile override var lastUsedMs: Long = clock()
         @Volatile override var asked: Boolean = false
         override val activeRequests: Int get() = active.get()
@@ -486,17 +517,31 @@ object BrowserFetch {
         }
 
         override fun showInteractive() {
+            if (destroyed.get()) return
             val closed = java.util.concurrent.CountDownLatch(1)
             val dialog = android.app.Dialog(Application())
+            activeDialog = dialog
             dialog.setOnDismissListener { closed.countDown() }
             dialog.setContentView(view)
-            dialog.show()
-            closed.await(5, TimeUnit.MINUTES)
+            if (destroyed.get()) {
+                activeDialog = null
+                return
+            }
+            try {
+                dialog.show()
+                if (!destroyed.get()) {
+                    closed.await(5, TimeUnit.MINUTES)
+                }
+            } finally {
+                activeDialog = null
+                runCatching { dialog.dismiss() }
+            }
         }
 
         override fun destroy() {
             if (destroyed.compareAndSet(false, true)) {
                 ready.completeExceptionally(IOException("Browser fetch session closed"))
+                runCatching { activeDialog?.dismiss() }
                 runCatching { view.destroy() }
             }
         }
@@ -541,6 +586,14 @@ object BrowserFetch {
             return toResponse(req, result)
         } catch (e: java.util.concurrent.TimeoutException) {
             transfer.cancel("The browser took too long to fetch ${req.url}")
+            if (transfer.future.isDone) {
+                runCatching {
+                    (transfer.future.getNow(null) as? FetchResult.Ok)?.bodyFile?.let { f ->
+                        activeBodyFiles.remove(f)
+                        f.delete()
+                    }
+                }
+            }
             throw IOException("The browser took too long to fetch ${req.url}", e)
         } catch (e: java.util.concurrent.ExecutionException) {
             val cause = e.cause
@@ -642,18 +695,21 @@ object BrowserFetch {
 
     private fun toResponse(req: Request, result: FetchResult): Response = when (result) {
         is FetchResult.Error -> throw IOException(result.message)
-        is FetchResult.Ok -> {
+        is FetchResult.Ok -> try {
             val headers = parseHeaders(result.headersJson)
             val contentType = headers["Content-Type"]?.toMediaTypeOrNull()
-            val body = TempFileResponseBody(result.bodyFile, result.length, contentType)
             Response.Builder()
                 .request(req)
                 .protocol(Protocol.HTTP_1_1)
                 .code(result.status)
                 .message("")
                 .headers(headers)
-                .body(body)
+                .body(TempFileResponseBody(result.bodyFile, result.length, contentType))
                 .build()
+        } catch (e: Throwable) {
+            activeBodyFiles.remove(result.bodyFile)
+            result.bodyFile.delete()
+            throw e
         }
     }
 
@@ -671,6 +727,7 @@ object BrowserFetch {
     ) : ResponseBody() {
         private val closed = AtomicBoolean(false)
         @Volatile private var streamOpened = false
+        init { activeBodyFiles += file }
         private val stream: BufferedSource by lazy {
             streamOpened = true
             val deleting = object : FilterInputStream(file.inputStream()) {
@@ -679,6 +736,7 @@ object BrowserFetch {
                         super.close()
                     } finally {
                         if (closed.compareAndSet(false, true)) {
+                            activeBodyFiles.remove(file)
                             file.delete()
                         }
                     }
@@ -693,6 +751,7 @@ object BrowserFetch {
         override fun close() {
             if (closed.compareAndSet(false, true)) {
                 if (streamOpened) runCatching { stream.close() }
+                activeBodyFiles.remove(file)
                 file.delete()
             }
         }

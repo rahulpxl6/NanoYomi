@@ -130,9 +130,13 @@ class CldrDateParsingTest {
             isLenient = false
             timeZone = utc
         }
-        assertTrue(ukSdf.parse("Jan 5, 2026 2:30 pm", ParsePosition(0)) != null)
-        assertTrue(ukSdf.parse("Jan 5, 2026 2:30 PM", ParsePosition(0)) != null)
-        assertFalse(ukSdf.format(ukSdf.parse("Jan 5, 2026 2:30 pm", ParsePosition(0))).isEmpty())
+        val pmPos = ParsePosition(0)
+        val pmParsed = ukSdf.parse("Jan 5, 2026 2:30 pm", pmPos)
+        assertTrue(pmParsed != null && pmPos.index == "Jan 5, 2026 2:30 pm".length)
+        val upperPos = ParsePosition(0)
+        val upperParsed = ukSdf.parse("Jan 5, 2026 2:30 PM", upperPos)
+        assertTrue(upperParsed != null && upperPos.index == "Jan 5, 2026 2:30 PM".length)
+        assertFalse(ukSdf.format(pmParsed).isEmpty())
     }
 
     @Test

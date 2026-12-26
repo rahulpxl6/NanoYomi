@@ -63,11 +63,11 @@ private fun Filter<*>.applyState(s: JsonObject) {
     when (val f = this) {
         is Filter.Select<*> -> {
             if (f.values.isEmpty()) return
-            prim?.intOrNull?.let { f.state = it.coerceIn(0, f.values.size - 1) }
+            prim?.takeIf { !it.isString }?.intOrNull?.let { f.state = it.coerceIn(0, f.values.size - 1) }
         }
         is Filter.Text -> prim?.takeIf { it.isString }?.contentOrNull?.let { f.state = it }
-        is Filter.CheckBox -> prim?.booleanOrNull?.let { f.state = it }
-        is Filter.TriState -> prim?.intOrNull?.let { f.state = it.coerceIn(0, 2) }
+        is Filter.CheckBox -> prim?.takeIf { !it.isString }?.booleanOrNull?.let { f.state = it }
+        is Filter.TriState -> prim?.takeIf { !it.isString }?.intOrNull?.let { f.state = it.coerceIn(0, 2) }
         is Filter.Group<*> -> (s["filters"] as? JsonArray)?.let { arr ->
             f.state.zip(arr).forEach { (c, cs) ->
                 (cs as? JsonObject)?.let { (c as? Filter<*>)?.applyState(it) }
@@ -76,8 +76,8 @@ private fun Filter<*>.applyState(s: JsonObject) {
         is Filter.Sort -> {
             val obj = st as? JsonObject ?: return
             if (f.values.isEmpty()) return
-            val index = obj["index"].asNonNullPrimitive()?.intOrNull ?: return
-            val asc = obj["ascending"].asNonNullPrimitive()?.booleanOrNull ?: (f.state?.ascending ?: true)
+            val index = obj["index"].asNonNullPrimitive()?.takeIf { !it.isString }?.intOrNull ?: return
+            val asc = obj["ascending"].asNonNullPrimitive()?.takeIf { !it.isString }?.booleanOrNull ?: (f.state?.ascending ?: true)
             f.state = Filter.Sort.Selection(index.coerceIn(0, f.values.size - 1), asc)
         }
         else -> {}

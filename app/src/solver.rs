@@ -19,10 +19,14 @@ pub fn url() -> Option<String> {
 /// Parses `base` into a `host:port` string suitable for `to_socket_addrs()`, handling IPv6 literals and userinfo.
 fn parse_solver_hostport(base: &str) -> Option<String> {
     let trimmed = base.trim();
-    let (default_port, after_scheme) = if let Some(r) = trimmed.strip_prefix("https://").or_else(|| trimmed.strip_prefix("HTTPS://")) {
-        (443u16, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("HTTP://")) {
-        (80u16, r)
+    let (default_port, after_scheme) = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("https") {
+            (443u16, rest)
+        } else if scheme.eq_ignore_ascii_case("http") {
+            (80u16, rest)
+        } else {
+            return None;
+        }
     } else {
         (80u16, trimmed)
     };
@@ -111,8 +115,8 @@ fn parse(status: u16, v: &Value) -> Result<Solved, String> {
 
 fn set_cookie(c: &Value, now: i64) -> Option<String> {
     let mut s = format!("{}={}", c["name"].as_str()?, c["value"].as_str()?);
-    if let Some(d) = c["domain"].as_str() {
-        s += &format!("; Domain={}", d.trim_start_matches('.'));
+    if let Some(d) = c["domain"].as_str().map(|s| s.trim().trim_start_matches('.')).filter(|s| !s.is_empty()) {
+        s += &format!("; Domain={d}");
     }
     s += &format!("; Path={}", c["path"].as_str().unwrap_or("/"));
     if let Some(exp) = c["expires"].as_f64().filter(|e| *e > 0.) {
@@ -163,7 +167,10 @@ mod tests {
         assert_eq!(parse_solver_hostport("https://[::1]").as_deref(), Some("[::1]:443"));
         assert_eq!(parse_solver_hostport("https://user:pass@solver.example.com/path").as_deref(), Some("solver.example.com:443"));
         assert_eq!(parse_solver_hostport("http://127.0.0.1:8191"), Some("127.0.0.1:8191".into()));
+        assert_eq!(parse_solver_hostport("Http://[::1]:8191/v1").as_deref(), Some("[::1]:8191"));
         assert_eq!(parse_solver_hostport("http://[::1]:bad"), None);
+        assert_eq!(parse_solver_hostport("ftp://[::1]/"), None);
         assert_eq!(parse_solver_hostport("http://"), None);
+        assert_eq!(set_cookie(&json!({ "name": "a", "value": "1", "domain": "" }), 0).as_deref(), Some("a=1; Path=/"));
     }
 }

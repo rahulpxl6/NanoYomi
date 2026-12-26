@@ -130,11 +130,11 @@ fun main(args: Array<String>) {
                         buildJsonObject {
                             put("id", id)
                             // Wrappers like ExceptionInInitializerError hide the real reason, so report the whole chain.
-                            put("error", generateSequence(e) { it.cause }.joinToString(" <- ") { "${it::class.java.name}: ${it.message}" })
+                            put("error", causeChain(e).joinToString(" <- ") { "${it::class.java.name}: ${it.message}" })
                             e.printStackTrace()
                             System.err.println(android.util.Log.RULE)
                             // Extensions may wrap it, so look through the cause chain.
-                            generateSequence(e) { it.cause }.filterIsInstance<CloudflareChallengeException>().firstOrNull()?.let {
+                            causeChain(e).filterIsInstance<CloudflareChallengeException>().firstOrNull()?.let {
                                 put("challenge", buildJsonObject { put("url", it.url); put("userAgent", it.userAgent) })
                             }
                         }
@@ -323,8 +323,10 @@ class Host {
                     val file = File.createTempFile("img", ".bin", downloadsDir())
                     val token = req.longOrNull("progress")
                     val ctx = currentCoroutineContext()
+                    val call = src.client.newCall(request)
+                    val cancelHandle = ctx[Job]?.invokeOnCompletion { if (it != null) call.cancel() }
                     try {
-                        src.client.newCall(request).awaitSuccess().use { res ->
+                        call.awaitSuccess().use { res ->
                             val total = res.body.contentLength()
                             val body = res.body.source()
                             file.sink().buffer().use { out ->
@@ -336,6 +338,8 @@ class Host {
                     } catch (e: Throwable) {
                         file.delete()
                         throw e
+                    } finally {
+                        cancelHandle?.dispose()
                     }
                     JsonPrimitive(file.path)
                 }
@@ -459,13 +463,18 @@ class Host {
             list.forEach { sources[it.id.toString()] = RegisteredSource(it, next) }
             if (old != null) {
                 val staleIds = old.sourceIds.filter { it !in newIdSet }
-                withSourcesLocked(old.sourceIds) {
-                    staleIds.forEach { id ->
-                        val cur = sources[id]
-                        if (cur != null && cur.owner === old) sources.remove(id, cur)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    try {
+                        withSourcesLocked(old.sourceIds) {
+                            staleIds.forEach { id ->
+                                val cur = sources[id]
+                                if (cur != null && cur.owner === old) sources.remove(id, cur)
+                            }
+                        }
+                    } finally {
+                        old.retireAndClose()
                     }
                 }
-                old.retireAndClose()
             }
             list
         }
@@ -474,13 +483,18 @@ class Host {
     /** Removes a package's sources and retires its classloader so its JAR handle releases once active calls drain. */
     private suspend fun unload(pkg: String): Boolean = withPkgLock(pkg) {
         val old = loadedByPkg.remove(pkg) ?: return@withPkgLock false
-        withSourcesLocked(old.sourceIds) {
-            old.sourceIds.forEach { id ->
-                val cur = sources[id]
-                if (cur != null && cur.owner === old) sources.remove(id, cur)
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            try {
+                withSourcesLocked(old.sourceIds) {
+                    old.sourceIds.forEach { id ->
+                        val cur = sources[id]
+                        if (cur != null && cur.owner === old) sources.remove(id, cur)
+                    }
+                }
+            } finally {
+                old.retireAndClose()
             }
         }
-        old.retireAndClose()
         true
     }
 
@@ -532,12 +546,24 @@ private fun Page.toJson() = buildJsonObject {
     put("imageUrl", imageUrl)
 }
 
+private val EXT_LIB_RE = Regex("""^(\d+)(?:\.(\d+))?""")
+
+private fun causeChain(root: Throwable): List<Throwable> {
+    val out = ArrayList<Throwable>()
+    val seen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Throwable, Boolean>())
+    var cur: Throwable? = root
+    while (cur != null && seen.add(cur)) {
+        out += cur
+        cur = cur.cause
+    }
+    return out
+}
+
 internal fun extLibWarning(extLib: String?): String? {
     if (extLib.isNullOrBlank()) return null
-    val parts = extLib.split('.').mapNotNull { it.toIntOrNull() }
-    if (parts.isEmpty()) return "Unknown extension lib version '$extLib'"
-    val major = parts[0]
-    val minor = parts.getOrElse(1) { 0 }
+    val match = EXT_LIB_RE.find(extLib.trim()) ?: return "Unknown extension lib version '$extLib'"
+    val major = match.groupValues[1].toIntOrNull() ?: return "Unknown extension lib version '$extLib'"
+    val minor = match.groupValues[2].toIntOrNull() ?: 0
     return if (major < 1 || (major == 1 && minor < 6)) {
         "Extension targets legacy lib $extLib (KuroYomi host targets 1.6+; legacy 1.4/1.5 RxJava APIs are not supported)"
     } else {

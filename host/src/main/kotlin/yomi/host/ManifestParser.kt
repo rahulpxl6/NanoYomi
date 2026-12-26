@@ -204,9 +204,9 @@ internal object ManifestParser {
         for (i in 0 until stringCount) {
             buf.position(offsetsPos + i * 4)
             val rel = buf.int
-            val sPos = dataBase + rel
+            val sPos = dataBase.toLong() + rel.toLong()
             if (rel < 0 || sPos >= chunkEnd) throw IllegalArgumentException("AXML string offset out of bounds")
-            out += if (isUtf8) readUtf8String(bytes, sPos, chunkEnd) else readUtf16String(bytes, sPos, chunkEnd)
+            out += if (isUtf8) readUtf8String(bytes, sPos.toInt(), chunkEnd) else readUtf16String(bytes, sPos.toInt(), chunkEnd)
         }
         return out
     }

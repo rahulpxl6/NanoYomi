@@ -41,6 +41,7 @@ public final class StringSearch {
             int d = collator.base.getDecomposition();
             if (s != lastStrength || d != lastDecomp) {
                 recompileAll();
+                targetCursor = 0;
             }
         }
     }
@@ -188,7 +189,7 @@ public final class StringSearch {
             if (!ok) continue;
             int e = targetEnds[endIdx];
             // Include trailing non-spacing combining marks ignored at PRIMARY/SECONDARY strength (e.g. NFD "e\u0301").
-            if (!checkIdentical) {
+            if (collator.base.getStrength() <= java.text.Collator.SECONDARY) {
                 while (e < n) {
                     int cp = target.codePointAt(e);
                     if (Character.getType(cp) != Character.NON_SPACING_MARK) break;
@@ -230,6 +231,7 @@ public final class StringSearch {
         }
         matchStart = DONE;
         matchLength = 0;
+        pos = n;
         return DONE;
     }
 

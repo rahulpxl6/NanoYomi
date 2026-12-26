@@ -146,15 +146,12 @@ fn filter_site_cookies(cookies: &[wry::cookie::Cookie<'static>], target_url: &st
     out
 }
 
-const PAGE_PASSED_JS: &str = r#"(() => {
+const PAGE_STATE_JS: &str = r#"(() => {
   const challenge = /just a moment|attention required|un instant|checking your browser/i.test(document.title || '')
     || !!document.querySelector('#challenge-form, #challenge-running, #challenge-stage, #cf-challenge-running, #cf-please-wait, .cf-browser-verification, [name="cf-turnstile-response"]');
-  return document.readyState === 'complete' && !challenge && !!document.body && document.body.innerText.trim().length > 0;
-})()"#;
-
-const HAS_CHALLENGE_JS: &str = r#"(() => {
-  return /just a moment|attention required|un instant|checking your browser/i.test(document.title || '')
-    || !!document.querySelector('#challenge-form, #challenge-running, #challenge-stage, #cf-challenge-running, #cf-please-wait, .cf-browser-verification, [name="cf-turnstile-response"]');
+  if (challenge) return 'challenge';
+  if (document.readyState === 'complete' && !!document.body && document.body.innerText.trim().length > 0) return 'passed';
+  return 'loading';
 })()"#;
 
 /// The checkbox as [left, top, width, height], or [] once it's solved.
@@ -196,6 +193,8 @@ enum Mode {
     Extension,
 }
 
+type SignInSnapshot = (String, Arc<Mutex<Vec<wry::cookie::Cookie<'static>>>>, Arc<Mutex<Vec<String>>>);
+
 pub struct Check {
     // Dropped before the view, so it can put the view back first.
     #[cfg(not(target_os = "linux"))]
@@ -218,6 +217,8 @@ pub struct Check {
     widget: Option<[f32; 4]>,
     /// Ticked, so it hides while the page finishes.
     solved: bool,
+    /// Shared final-snapshot slot for `SignIn` so closing between ticks keeps latest cookies.
+    sign_in_snapshot: Option<SignInSnapshot>,
     /// Keeps per-host / single-slot UI locks alive until the panel finishes closing.
     _locks: Vec<async_lock::MutexGuardArc<()>>,
     _sub: Subscription,
@@ -225,6 +226,13 @@ pub struct Check {
 
 impl Drop for Check {
     fn drop(&mut self) {
+        if let Some((ref target_url, ref last_arc, ref visited_arc)) = self.sign_in_snapshot {
+            let visited = visited_arc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let snap = collect_scoped_cookies(&self.webview, target_url, &visited);
+            if !snap.is_empty() {
+                *last_arc.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+            }
+        }
         crate::webviews::native::clear_isolated_world(&self.webview);
         // Tear down non-extension pages immediately so embedded iframes (like YouTube) stop and free memory.
         if !self.extension {
@@ -419,7 +427,13 @@ impl Check {
         #[cfg(target_os = "linux")]
         let watch_closed = closed.clone();
 
+        let visited_shared = Arc::new(Mutex::new(vec![url.clone()]));
+        let last_shared = Arc::new(Mutex::new(Vec::<wry::cookie::Cookie<'static>>::new()));
+        let sign_in_snapshot = sign_in.then(|| (url.clone(), last_shared.clone(), visited_shared.clone()));
+
         // An extension watches its own page, so there are no cookies to wait for.
+        let visited_task = visited_shared.clone();
+        let last_task = last_shared.clone();
         let cookies = cx.spawn_in(window, async move |this, cx| {
             if extension {
                 return;
@@ -434,16 +448,14 @@ impl Check {
             let mut stale: Option<Vec<String>> = None;
             let mut deleted_stale = false;
             let mut challenge_ticks = 0u32;
-            let mut visited_urls: Vec<String> = vec![url.clone()];
             let started = std::time::Instant::now();
-            // Two passing checks in a row count as solved.
-            let passed = Arc::new(AtomicBool::new(false));
-            let saw_challenge = Arc::new(AtomicBool::new(false));
+            // Single in-flight page-state eval prevents out-of-order races and unbounded pending queues.
+            let state_code = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0=none, 1=loading, 2=passed, 3=challenge
+            let state_in_flight = Arc::new(AtomicBool::new(false));
             let agent = Arc::new(Mutex::new(user_agent.clone()));
             let mut clear_ticks = 0;
             let mut shown = sign_in;
             let mut sign_in_tick = 0u32;
-            let mut last: Vec<wry::cookie::Cookie<'static>> = Vec::new();
             if sign_in {
                 let _ = this.update(cx, |this: &mut Check, cx| {
                     this.shown = true;
@@ -484,10 +496,10 @@ impl Check {
                 }
                 // Give up eventually, or every queued page waits behind it.
                 if !sign_in && started.elapsed() > TIMEOUT {
+                    finish(cx);
                     if let Some(tx) = tx.take() {
                         let _ = tx.send(Err("Verification timed out".into()));
                     }
-                    finish(cx);
                     return;
                 }
                 // Clone the Rc out of Check so cookies_for_url runs without holding a GPUI Entity borrow.
@@ -498,16 +510,18 @@ impl Check {
                 };
                 if let Some(cur) = current_url
                     && cur.starts_with("http")
-                    && !visited_urls.iter().any(|u| u == &cur)
-                    && visited_urls.len() < 16
                 {
-                    visited_urls.push(cur);
+                    let mut v = visited_task.lock().unwrap_or_else(|e| e.into_inner());
+                    if !v.iter().any(|u| u == &cur) && v.len() < 16 {
+                        v.push(cur);
+                    }
                 }
+                let visited_urls = visited_task.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if sign_in {
                     sign_in_tick = sign_in_tick.wrapping_add(1);
-                    // Throttle cookie snapshots during SignIn so idle panels don't pump Win32 every second.
                     if sign_in_tick == 1 || sign_in_tick.is_multiple_of(3) {
-                        last = collect_scoped_cookies(&wv_rc, &url, &visited_urls);
+                        let snap = collect_scoped_cookies(&wv_rc, &url, &visited_urls);
+                        *last_task.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                     }
                     if agent.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
                         let agent_cb = agent.clone();
@@ -533,16 +547,19 @@ impl Check {
                     .map(|c| c.value().to_string())
                     .collect::<Vec<_>>();
                 let stale_list = stale.get_or_insert_with(|| url_cookies.clone());
-                let saw_pass = passed.swap(false, Ordering::Relaxed);
-                let is_challenged = saw_challenge.swap(false, Ordering::Relaxed);
-                if saw_pass {
-                    clear_ticks += 1;
-                    challenge_ticks = 0;
-                } else {
-                    clear_ticks = 0;
-                    if is_challenged {
+                match state_code.swap(0, Ordering::Relaxed) {
+                    2 => {
+                        clear_ticks += 1;
+                        challenge_ticks = 0;
+                    }
+                    3 => {
+                        clear_ticks = 0;
                         challenge_ticks += 1;
                     }
+                    1 => {
+                        clear_ticks = 0;
+                    }
+                    _ => {}
                 }
                 // Only clear this site's stale cf_clearance if an actual challenge page stays stuck for 4+ seconds.
                 if !deleted_stale && challenge_ticks >= 4 && !url_cookies.is_empty() && url_cookies.iter().all(|v| stale_list.contains(v)) {
@@ -559,10 +576,7 @@ impl Check {
                     continue;
                 }
                 let needs_agent = agent.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-                let agent_cb = needs_agent.then(|| agent.clone());
-                let p = passed.clone();
-                let ch_flag = saw_challenge.clone();
-                if let Some(a) = agent_cb {
+                if let Some(a) = needs_agent.then(|| agent.clone()) {
                     crate::webviews::read_page(&wv_rc, "navigator.userAgent", move |r| {
                         if let Ok(ua) = serde_json::from_str::<String>(&r)
                             && !ua.is_empty()
@@ -571,16 +585,19 @@ impl Check {
                         }
                     });
                 }
-                crate::webviews::read_page(&wv_rc, PAGE_PASSED_JS, move |r| {
-                    if r == "true" {
-                        p.store(true, Ordering::Relaxed);
-                    }
-                });
-                crate::webviews::read_page(&wv_rc, HAS_CHALLENGE_JS, move |r| {
-                    if r == "true" {
-                        ch_flag.store(true, Ordering::Relaxed);
-                    }
-                });
+                if !state_in_flight.swap(true, Ordering::AcqRel) {
+                    let st = state_code.clone();
+                    let fl = state_in_flight.clone();
+                    crate::webviews::read_page(&wv_rc, PAGE_STATE_JS, move |r| {
+                        let code = match r.trim().trim_matches('"') {
+                            "passed" => 2,
+                            "challenge" => 3,
+                            _ => 1,
+                        };
+                        st.store(code, Ordering::Relaxed);
+                        fl.store(false, Ordering::Release);
+                    });
+                }
                 if !url_cookies.iter().any(|v| !stale_list.contains(v)) && clear_ticks < 2 {
                     continue;
                 }
@@ -598,17 +615,19 @@ impl Check {
                 if ok {
                     ok = host.call("setUserAgent", serde_json::json!({ "url": url, "userAgent": passed_agent })).await.is_ok();
                 }
+                finish(cx);
                 if let Some(tx) = tx.take() {
                     let _ = tx.send(Ok(ok));
                 }
-                finish(cx);
                 return;
             }
             if let Some(tx) = tx.take() {
                 let _ = tx.send(Err("Verification was cancelled".into()));
             }
-            // Closing the panel ends a sign-in, so hand over its site & SSO subdomain cookies.
-            for (cookie_url, header_values) in filter_site_cookies(&last, &url, &visited_urls) {
+            // Closing the panel ends a sign-in, so hand over its final snapshot (including Check::drop capture).
+            let final_cookies = last_task.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let final_visited = visited_task.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for (cookie_url, header_values) in filter_site_cookies(&final_cookies, &url, &final_visited) {
                 let _ = host.set_cookies(&cookie_url, header_values).await;
             }
             let signed_in_agent = agent.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -645,6 +664,7 @@ impl Check {
             picture: None,
             widget: None,
             solved: false,
+            sign_in_snapshot,
             _locks: locks,
             _sub: sub,
         }
@@ -918,18 +938,28 @@ fn bounds(x: f32, y: f32, w: f32, h: f32) -> wry::Rect {
 }
 
 fn collect_scoped_cookies(wv: &wry::WebView, target_url: &str, visited_urls: &[String]) -> Vec<wry::cookie::Cookie<'static>> {
-    let mut query_urls: HashSet<String> = HashSet::new();
+    let mut query_urls: Vec<(String, String)> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
     let mut add_url_and_base = |u: &str| {
         if let Some((scheme, host)) = url_scheme_and_host(u) {
             let base = registrable_domain(&host);
-            if base == "cloudflare.com" || base == "challenges.cloudflare.com" {
+            if base == "cloudflare.com" {
                 return;
             }
-            let h_fmt = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host };
-            query_urls.insert(u.to_string());
-            query_urls.insert(format!("{scheme}://{h_fmt}/"));
+            let h_fmt = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.clone() };
+            let exact = u.to_string();
+            if seen_urls.insert(exact.clone()) {
+                query_urls.push((exact, host.clone()));
+            }
+            let origin = format!("{scheme}://{h_fmt}/");
+            if seen_urls.insert(origin.clone()) {
+                query_urls.push((origin, host.clone()));
+            }
             if !base.is_empty() && base != h_fmt {
-                query_urls.insert(format!("{scheme}://{base}/"));
+                let base_url = format!("{scheme}://{base}/");
+                if seen_urls.insert(base_url.clone()) {
+                    query_urls.push((base_url, base));
+                }
             }
         }
     };
@@ -939,10 +969,16 @@ fn collect_scoped_cookies(wv: &wry::WebView, target_url: &str, visited_urls: &[S
     }
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
     let mut out = Vec::new();
-    for u in query_urls {
+    for (u, fallback_host) in query_urls {
         if let Ok(list) = wv.cookies_for_url(&u) {
             for c in list {
-                let dom = c.domain().unwrap_or("").trim().trim_start_matches('.').to_ascii_lowercase();
+                let dom = c
+                    .domain()
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or(&fallback_host)
+                    .trim()
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase();
                 let key = (c.name().to_string(), dom, c.path().unwrap_or("/").to_string());
                 if seen.insert(key) {
                     out.push(c);

@@ -42,7 +42,7 @@ object Protocol {
 object WebViews {
     private val views = ConcurrentHashMap<Int, WebView>()
     private val nextId = AtomicInteger(1)
-    private val callbacks = ConcurrentHashMap<Long, ValueCallback<String>>()
+    private val callbacks = ConcurrentHashMap<Long, Pair<Int, ValueCallback<String>>>()
     private val nextCallback = AtomicLong(1)
     private val main by lazy { Handler(Looper.getMainLooper()) }
     private val javaBridge = Executors.newCachedThreadPool { Thread(it, "JavaBridge").apply { isDaemon = true } }
@@ -74,8 +74,9 @@ object WebViews {
     fun unregister(view: WebView) {
         views.remove(view.id)
         presented.remove(view.id)
+        callbacks.entries.removeIf { it.value.first == view.id }
     }
-    fun callback(cb: ValueCallback<String>): Long = nextCallback.getAndIncrement().also { callbacks[it] = cb }
+    fun callback(cb: ValueCallback<String>, viewId: Int = -1): Long = nextCallback.getAndIncrement().also { callbacks[it] = viewId to cb }
 
     fun cssWidth(v: WebView): Int = sizeOr(v.width, v.resources.displayMetrics.widthPixels, v)
     fun cssHeight(v: WebView): Int = sizeOr(v.height, v.resources.displayMetrics.heightPixels, v)
@@ -99,7 +100,7 @@ object WebViews {
         when (s("wvEvent")) {
             "eval" -> {
                 val cbId = (msg["cb"] as? JsonPrimitive)?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.contentOrNull?.toLongOrNull() ?: return
-                val cb = callbacks.remove(cbId) ?: return
+                val cb = callbacks.remove(cbId)?.second ?: return
                 val valueEl = msg["value"]
                 val value = if (valueEl == null || valueEl is kotlinx.serialization.json.JsonNull) {
                     "null"
@@ -134,8 +135,11 @@ object WebViews {
                         .onFailure { System.err.println("shouldInterceptRequest: $it") }
                         .getOrNull()
                     // Only fetch() waits for an answer. Stream response body through a temp file to avoid base64 OOM on stdout.
-                    val id = (msg["id"] as? JsonPrimitive)?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.contentOrNull ?: return@execute
-                    if (v.destroyed) return@execute
+                    val id = (msg["id"] as? JsonPrimitive)?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.contentOrNull
+                    if (id == null || v.destroyed) {
+                        runCatching { response?.data?.close() }
+                        return@execute
+                    }
                     deliverIntercept(v.id, id, response)
                 }
             }
@@ -190,10 +194,12 @@ object WebViews {
     }
 
     internal fun writeInterceptFile(data: java.io.InputStream, dir: File = wvInterceptDir(), maxBytes: Long = MAX_DOWNLOAD_BYTES): File? {
-        val file = File.createTempFile("wv-", ".bin", dir)
+        var file: File? = null
         return try {
             data.use { input ->
-                FileOutputStream(file).use { out ->
+                val created = File.createTempFile("wv-", ".bin", dir)
+                file = created
+                FileOutputStream(created).use { out ->
                     val buf = ByteArray(8192)
                     var total = 0L
                     while (true) {
@@ -204,10 +210,10 @@ object WebViews {
                         out.write(buf, 0, n)
                     }
                 }
+                created
             }
-            file
         } catch (e: Throwable) {
-            file.delete()
+            file?.delete()
             System.err.println("writeInterceptFile failed: $e")
             null
         }
@@ -255,7 +261,11 @@ object WebViews {
                         }
                         view.bridgeQueue.removeFirst()
                     }
-                    next.run()
+                    try {
+                        next.run()
+                    } catch (e: Throwable) {
+                        System.err.println("WebView bridge task failed: $e")
+                    }
                 }
             }
         }
@@ -291,6 +301,9 @@ object WebViews {
                 p != null && !p.isString && p.booleanOrNull != null && (type == Boolean::class.javaPrimitiveType || type == Boolean::class.javaObjectType) -> 5
                 p != null && !p.isString && p.intOrNull != null && (type == Int::class.javaPrimitiveType || type == Int::class.javaObjectType) -> 5
                 p != null && !p.isString && p.contentOrNull?.toLongOrNull() != null && (type == Long::class.javaPrimitiveType || type == Long::class.javaObjectType) -> 4
+                p != null && !p.isString && p.contentOrNull?.toShortOrNull() != null && (type == Short::class.javaPrimitiveType || type == Short::class.javaObjectType) -> 4
+                p != null && !p.isString && p.contentOrNull?.toByteOrNull() != null && (type == Byte::class.javaPrimitiveType || type == Byte::class.javaObjectType) -> 4
+                p?.isString == true && p.contentOrNull?.length == 1 && (type == Char::class.javaPrimitiveType || type == Char::class.javaObjectType) -> 4
                 p != null && !p.isString && p.contentOrNull?.toDoubleOrNull() != null && (type == Double::class.javaPrimitiveType || type == Double::class.javaObjectType) -> 3
                 p != null && !p.isString && p.contentOrNull?.toFloatOrNull() != null && (type == Float::class.javaPrimitiveType || type == Float::class.javaObjectType) -> 2
                 type == String::class.java -> 1
@@ -401,8 +414,7 @@ object WebViews {
                 else -> return null
             }
             val inner = h.substring(1, h.length - 1)
-            if (inner.isEmpty() || !inner.all { it in '0'..'9' || it in 'a'..'f' || it == ':' || it == '.' }) return null
-            val canon = runCatching { "[${java.net.InetAddress.getByName(inner).hostAddress}]" }.getOrDefault(h)
+            val canon = eu.kanade.tachiyomi.network.DynamicDohDns.canonicalIpv6Literal(inner)?.let { "[$it]" } ?: return null
             canon to p
         } else {
             val colon = authority.lastIndexOf(':')
@@ -427,7 +439,8 @@ object WebViews {
         if (o.scheme != r.scheme || o.port != r.port) return false
         if (!r.host.startsWith("*.")) return r.host == o.host
         val base = r.host.removePrefix("*.")
-        return base.isNotEmpty() && '.' in base && !base.startsWith(".") && (o.host == base || o.host.endsWith(".$base"))
+        if (base.isEmpty() || '.' !in base || base.startsWith(".")) return false
+        return o.host == base || (o.host.endsWith(".$base") && o.host.length > base.length + 1 && !o.host.startsWith("."))
     }
 
     internal fun wvInterceptDir(): File = File(android.app.Application().cacheDir, "wv-intercept").apply { mkdirs() }
